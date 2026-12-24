@@ -23,7 +23,7 @@ your game scripts, scenes and resources, and never touches anything else.
 - Reads the last game session from game_runtime.log / last_godot_run.log
   and lists only fresh errors: ERROR, SCRIPT ERROR and [WARN_DEAD_FEATURE],
   after the last [BOOT].
-- Searches the projects lore and knowledge base (--search "query").
+- Searches the project's lore and knowledge base (--search "query").
 - Builds .glb models through Blender. When Blender is not installed it
   prints how to install it instead of failing.
 - Runs as an MCP server (stdio JSON-RPC 2.0) that DeepSeek Harness starts
@@ -54,7 +54,7 @@ file is only for the marketplace listing.
 
 | Command | What it does |
 |---|---|
-| /audit-game | Checks the project: python3 ${PLUGIN_ROOT}/tools/dsh_mcp_godot.py --audit (default GAME, or --audit <PATH>). |
+| /audit-game | Checks the project: python3 ${PLUGIN_ROOT}/tools/dsh_mcp_godot.py --audit (default GAME, or --audit <path>). |
 | /fix-log | Reads fresh bugs from the last session, fixes them, runs the post-hook, audits again, writes a lesson into the knowledge base. |
 | /next-task | Takes the next READY task from 00_PROJECT_MANAGEMENT/TASK_REGISTRY.md, works only inside its write_paths, audits the changed files, updates the task status. |
 | /make-3d <description> | Scaffolds a Blender generator script, you add the geometry, then it builds <name>.glb into GAME/assets/models/. |
