@@ -22,10 +22,27 @@ import argparse
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+
+def _godot_headless_cmd(project_root):
+    """Команда реального парсера движка (опционально; только если движок доступен в системе)."""
+    godot = shutil.which("godot")
+    if godot:
+        return [godot, "--headless", "--path", str(project_root), "--quit"]
+    flatpak = shutil.which("flatpak")
+    if flatpak:
+        return [flatpak, "run", "org.godotengine.Godot", "--headless", "--path", str(project_root), "--quit"]
+    return None
+
+
+_RE_ENGINE_PARSE = re.compile(r"(?i:parse error|parse error|script error)")
+_RE_ENGINE_FILELINE = re.compile(r"res://([^:]+):(\d+)")
 
 # --------------------------------------------------------------------------
 # Пути проекта
@@ -63,7 +80,8 @@ RULES = {
     "LOAD_STEPS_MISMATCH": "load_steps в .tscn != 1 + ext_resource + sub_resource",
     "LOAD_STEPS_MISSING": "в .tscn отсутствует load_steps",
     "MODULATE_ON_NODE3D": "свойство modulate есть только у CanvasItem (2D/Control); у Node3D/CharacterBody3D его нет - обращение даёт Parse Error в Godot 4.8",
-    "MISSING_PRELOAD_CONST": "class_name из другого .gd использован в const-инициализаторе без локального const X = preload(\"res://...X.gd\") (глобальная регистрация может не успеть при загрузке скрипта)",
+    "MISSING_PRELOAD_CONST": "class_name из другого .gd упомянут в теле файла без локального const X = preload(\"res://...X.gd\") в начале файла (глобальная регистрация может не успеть при загрузке скрипта; preload парсится в один проход, до class_name)",
+    "ENGINE_PARSE_ERROR": "реальный парсер движка (godot --headless --path . --quit / flatpak) сообщил Parse Error / SCRIPT ERROR в .gd/.tscn/.tres - синтаксис сломан правкой строками (урок TASK-046-parse)",
     "AUDIOSERVER_GET_BUS_MUTE": "AudioServer.get_bus_mute() не существует в Godot 4.8 - используй AudioServer.is_bus_mute()",
     "TRES_MISSING_EXT_RESOURCE": "в .tres-ресурсе со script_class отсутствует секция [ext_resource] со ссылкой на скрипт (урок: байки bylichka_group_b/c - Parse Error Unexpected end of file после патча заголовка; нужен живой путь скрипта + [resource] без лишней строки uid=)",
     "TRES_MISSING_RESOURCE": "в .tres отсутствует секция [resource] с полями ресурса",
@@ -287,7 +305,7 @@ def _collect_tscn_files(root: Path, target: Optional[Path]) -> List[Path]:
 # Аудит (один проход на файл)
 # --------------------------------------------------------------------------
 
-def godot_static_audit(project_root: Optional[str] = None, target: Optional[str] = None) -> Dict[str, Any]:
+def godot_static_audit(project_root: Optional[str] = None, target: Optional[str] = None, engine_parse: bool = False) -> Dict[str, Any]:
     t0 = time.perf_counter()
     root = Path(project_root).resolve() if project_root else ROOT
     findings: List[Dict[str, Any]] = []
@@ -369,13 +387,13 @@ def godot_static_audit(project_root: Optional[str] = None, target: Optional[str]
                 findings.append({"file": rel, "line": i, "rule": "AUDIOSERVER_GET_BUS_MUTE",
                                  "message": RULES["AUDIOSERVER_GET_BUS_MUTE"],
                                  "fix": "AudioServer.is_bus_mute(idx)"})
-        # Антипаттерн 2: class_name из другого .gd в const-инициализаторе без локального preload
-        in_const_block2 = False
+        # Антипаттерн 2 (расширен на весь файл): class_name из другого .gd упомянут в ЛЮБОМ месте тела файла
+        # без локального const X = preload("res://...X.gd") в начале файла (не только в const-инициализаторе).
         for i2, line2 in enumerate(lines, start=1):
             stripped2 = line2.strip()
-            if stripped2.startswith("const ") and "=" in stripped2:
-                in_const_block2 = True
-            if not in_const_block2:
+            if stripped2.startswith("class_name "):
+                continue
+            if "preload(" in line2 or "load(" in line2:
                 continue
             code2 = _strip_code(line2)
             for name, locs in class_names.items():
@@ -431,6 +449,24 @@ def godot_static_audit(project_root: Optional[str] = None, target: Optional[str]
         _check_tres_sections(text, rel, findings)
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if engine_parse:
+        cmd = _godot_headless_cmd(root)
+        if cmd:
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=420, cwd=str(root))
+                out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                parsed = 0
+                for ln in out.splitlines():
+                    if _RE_ENGINE_PARSE.search(ln):
+                        fm = _RE_ENGINE_FILELINE.search(ln)
+                        findings.append({"file": fm.group(1) if fm else "project", "line": int(fm.group(2)) if fm else 0, "rule": "ENGINE_PARSE_ERROR",
+                                         "message": "движок: " + ln.strip()[:300], "fix": "править строку из вывода движка (запуск: godot --headless --path PROJECT --quit)"})
+                        parsed += 1
+                engine_note = "engine_parse: ran " + " ".join(cmd) + ", parse_findings=" + str(parsed)
+            except Exception as e:
+                engine_note = "engine_parse: run failed: " + str(e)
+        else:
+            engine_note = "engine_parse: godot/flatpak org.godotengine.Godot not available - real parser run skipped"
     return {
         "ok": True,
         "tool": "godot_static_audit",
@@ -777,6 +813,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--search", default=None, metavar="QUERY", help="поиск по 02_WORLD_DESIGN/ и KNOWLEDGE_BASE/")
     parser.add_argument("--fix", default=None, metavar="FILE.gd", help="применить пост-фикс к .gd (пробелы->табы, var := -> var =) и показать аудит файла")
     parser.add_argument("--lesson", default=None, metavar="TEXT", help="дописать урок в 04_LESSONS_LEARNED.md")
+    parser.add_argument("--engine-parse", action="store_true", help="опционально прогнать реальный парсер движка (godot/flatpak --headless --path . --quit), если движок доступен в системе")
     parser.add_argument("--selftest", action="store_true", help="аудит + баги + поиск на текущем проекте")
     parser.add_argument("--mcp", action="store_true", help="принудительно запустить stdio MCP-сервер")
     parser.add_argument("--fix-load-steps", nargs="?", const="GAME", default=None, metavar="PATH",
@@ -807,8 +844,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         res = fix_load_steps(target=None if args.fix_load_steps == "GAME" else args.fix_load_steps)
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res["ok"] else 1
+    if args.engine_parse:
+        res = godot_static_audit(engine_parse=True)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res["ok"] else 1
     if args.selftest:
-        out = {"audit": godot_static_audit(), "bugs": read_latest_game_bugs(),
+        out = {"audit": godot_static_audit(engine_parse=args.engine_parse), "bugs": read_latest_game_bugs(),
                "search": search_lore_and_kb("тактическая пауза", max_results=5)}
         print(json.dumps(out, ensure_ascii=False))
         return 0
