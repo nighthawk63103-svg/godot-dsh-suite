@@ -1,120 +1,127 @@
-# godot-dsh-suite — плагин DeepSeek Harness для Godot 4.8
+[English](README.md) | [Русский](README.ru.md)
 
-Отдельный самостоятельный репозиторий плагина DSH (не зависит от папки игры
-`<PROJECT_ROOT>`). Содержит инструментарий аудита/авто-фикса кода и сцен
-Godot 4.8, мост сборки `.glb` через Blender, три скилла, четыре слэш-команды и эталонные
-справочники по Godot 4.8 из базы знаний проекта.
+# godot-dsh-suite
 
-## Состав
+A DeepSeek Harness plugin that checks and fixes Godot 4.8 projects.
+It lives in its own folder and works in any project: it only reads and edits
+your game scripts, scenes and resources, and never touches anything else.
 
-| Путь | Что это |
+## What it does
+
+- Audits .gd scripts, .tscn scenes and .tres resources for common Godot 4.8
+  mistakes: leading spaces instead of tabs, mixed indentation, duplicate
+  class_name, missing const X = preload(...), old API names (has_tree(),
+  billboard_mode, initial_speed_min/max, initial_scale_min/max), unbalanced
+  () [] {} brackets, wrong load_steps, duplicate func names, wrong
+  PackedStringArray(...) calls.
+- Checks boss resources (GAME/resources/enemies/*.tres) and bylichki
+  resources (GAME/resources/bylichki/*.tres): the files exist, the script
+  reference is present, the [resource] section is there, load_steps is right.
+- Fixes some problems on its own: load_steps in scenes and resources, and
+  after a script change it turns leading 4 spaces into tabs and normalises
+  var x := outside const to var x =.
+- Reads the last game session from game_runtime.log / last_godot_run.log
+  and lists only fresh errors: ERROR, SCRIPT ERROR and [WARN_DEAD_FEATURE],
+  after the last [BOOT].
+- Searches the projects lore and knowledge base (--search "query").
+- Builds .glb models through Blender. When Blender is not installed it
+  prints how to install it instead of failing.
+- Runs as an MCP server (stdio JSON-RPC 2.0) that DeepSeek Harness starts
+  from plugin.json.
+
+## Install in one minute
+
+1. Open the Plugins page in DeepSeek Harness (side panel, profile plugins).
+2. Click + Add plugin.
+3. Type the local folder path into the "package or address" field:
+   ~/godot-dsh-suite
+4. Confirm. DeepSeek Harness copies the folder into your profile and reads
+   plugin.json:
+   - skills - the three skills below;
+   - commands - the four slash commands below;
+   - mcpServers.godot-dsh-tools - the stdio MCP server
+     (python3 ${PLUGIN_ROOT}/tools/dsh_mcp_godot.py --mcp).
+5. Open the plugin page and check that the skills (godot-static-guard,
+   godot-runtime-debugger, blender-3d-generator) and the commands
+   (audit-game, fix-log, next-task, make-3d) are listed.
+
+The plugin does not need .dsh-plugin/index.json for a local install - that
+file is only for the marketplace listing.
+
+## Commands and skills
+
+### Slash commands
+
+| Command | What it does |
 |---|---|
-| `plugin.json` | Манифест плагина (имя, версия, скиллы, слэш-команды, MCP-сервер). Все пути относительные — `${PLUGIN_ROOT}` указывает на каталог установленного плагина. |
-| `.dsh-plugin/index.json` | Самодокументированный индекс плагина (метаданные для маркетплейс-витрины DSH). Для локальной установки не обязателен — DSH читает `plugin.json`. |
-| `tools/dsh_mcp_godot.py` | Локальный MCP-сервер (stdio JSON-RPC 2.0) + CLI: `--audit / --bugs / --search / --fix / --lesson / --fix-load-steps / --selftest / --mcp`. |
-| `tools/post_write_guard.py` | Пост-хук авто-исправления `.gd`: ведущие 4 пробела → таб, `var x :=` вне const → `var x =`, затем аудит файла. |
-| `tools/dsh_mcp_blender.py` | Мост DSH ↔ Blender: `--check` (наличие Blender), `--scaffold <slug>` (заготовка генератора в `GAME/assets/models/<slug>_gen.py`), `--script <gen.py> --out <name>.glb`. |
-| `tools/__init__.py`, `tools/README.md` | Пакетный маркер и краткая справка. |
-| `commands/audit-game.md` … `make-3d.md` | Слэш-команды `/audit-game`, `/fix-log`, `/next-task`, `/make-3d`. |
-| `skills/*/SKILL.md` | Скиллы `godot-static-guard`, `godot-runtime-debugger`, `blender-3d-generator`. |
-| `knowledge/*.md` | Эталонные справочники Godot 4.8 из `03_TECHNICAL_ARCHITECTURE/KNOWLEDGE_BASE/` (01_GODOT4_PITFALLS, 02_GAME_SYSTEMS_API, 03_ORCHESTRATOR_AND_HARNESS, 04_LESSONS_LEARNED, 05_DEVELOPMENT_BLUEPRINT). |
+| /audit-game | Checks the project: python3 ${PLUGIN_ROOT}/tools/dsh_mcp_godot.py --audit (default GAME, or --audit <PATH>). |
+| /fix-log | Reads fresh bugs from the last session, fixes them, runs the post-hook, audits again, writes a lesson into the knowledge base. |
+| /next-task | Takes the next READY task from 00_PROJECT_MANAGEMENT/TASK_REGISTRY.md, works only inside its write_paths, audits the changed files, updates the task status. |
+| /make-3d <description> | Scaffolds a Blender generator script, you add the geometry, then it builds <name>.glb into GAME/assets/models/. |
 
-## Возможности
+### Skills
 
-1. **Статический аудит Godot 4.8** (10 правил, ~0.1 c на `GAME/`):
-   `var x :=` из нетипизированного Variant (INFERRED_DECLARATION); устаревший API
-   (`has_tree()`, `billboard_mode`, `initial_speed_min/max`, `initial_scale_min/max`);
-   дубликаты `class_name`; ведущие 4+ пробела вместо табов; смешанные отступы; баланс скобок
-   `() [] {}` вне строк и комментариев; `load_steps` в `.tscn`/`.tres` = `1 + ext_resource + sub_resource`.
-2. **Сверка ресурсов** боссов `GAME/resources/enemies/*.tres` и байки `GAME/resources/bylichki/*.tres`
-   (файлы существуют, `load_steps` корректен).
-3. **Авто-фикс `load_steps`** (`--fix-load-steps [PATH]`) и пост-хук `post_write_guard.py`.
-4. **Разбор свежих багов** последней сессии из `game_runtime.log` / `last_godot_run.log`
-   (только ERROR / SCRIPT ERROR / [WARN_DEAD_FEATURE] после последнего [BOOT]).
-5. **Поиск по лору и базе знаний** (`--search "запрос"`).
-6. **Сборка `.glb`** через Blender (без Blender печатает инструкцию по установке).
-7. **MCP-режим**: stdio JSON-RPC 2.0, инструменты `godot_static_audit`, `read_latest_game_bugs`, `search_lore_and_kb`.
+- godot-static-guard - static audit and auto-fix of Godot 4.8 code and
+  scenes (leading spaces, var :=, duplicate names, brackets, load_steps).
+- godot-runtime-debugger - work with the game runtime log and the fresh
+  bugs of the last session.
+- blender-3d-generator - scaffold Blender generator scripts and build
+  .glb models.
 
-## Слэш-команды
+The MCP server godot-dsh-tools exposes three tools: godot_static_audit,
+read_latest_game_bugs, search_lore_and_kb.
 
-| Команда | Действие |
-|---|---|
-| `/audit-game` | Целостность проекта: `python3 ${PLUGIN_ROOT}/tools/dsh_mcp_godot.py --audit` (по умолчанию `GAME`, или `--audit <PATH>`). |
-| `/fix-log` | Разобрать свежие баги последней сессии: `--bugs` → исправить → `post_write_guard.py` → повторный `--audit` → урок в `04_LESSONS_LEARNED.md`. |
-| `/next-task` | Взять следующую READY-задачу из `00_PROJECT_MANAGEMENT/TASK_REGISTRY.md`, выполнить строго в её `write_paths`, прогнать `--audit`, обновить статус. |
-| `/make-3d <описание>` | `--scaffold <slug>` → дописать геометрию → `--script … --out ….glb` в `GAME/assets/models/`. |
-
-## Установка через «+ Добавить плагин» в DeepSeek Harness
-
-1. Откройте боковую панель **Plugins** (страница плагинов профиля).
-2. Нажмите **«+ Добавить плагин»**.
-3. В поле «пакет или адрес» введите путь к локальному каталогу плагина:
-   `~/godot-dsh-suite`
-   (формат: локальный каталог; DSH копирует его в `~/.dsh/profiles/<профиль>/plugins/godot-dsh-suite/`).
-4. Подтвердите установку. DSH читает корневой `plugin.json`:
-   - `skills` → регистрирует скиллы из `skills/<имя>/SKILL.md`;
-   - `commands` → регистрирует слэш-команды из `commands/<имя>.md`;
-   - `mcpServers.godot-dsh-tools` → поднимает stdio MCP-сервер
-   `python3 ${PLUGIN_ROOT}/tools/dsh_mcp_godot.py --mcp`.
-5. Проверьте, что на странице плагина появились скиллы (`godot-static-guard`,
-   `godot-runtime-debugger`, `blender-3d-generator`) и команды (`audit-game`, `fix-log`,
-   `next-task`, `make-3d`).
-
-Замечания по совместимости манифеста:
-- формат точно повторяет установленный плагин-образец `~/.dsh/profiles/desktop/plugins/godot-dsh-suite/plugin.json` (ключи `name`, `version`, `description`, `skills`, `commands`, `mcpServers`);
-- пути в `mcpServers` относительные (`${PLUGIN_ROOT}`), чтобы плагин работал в любом проекте после копирования в `plugins/<имя>/`;
-- `.dsh-plugin/index.json` — самодокументированный индекс для витрины/маркетплейса; для локальной установки каталога DSH его не требует (рабочий установленный образец его не содержит).
-
-## Примеры использования
+## Run examples
 
 ```bash
-# 1. Аудит всего проекта (корень проекта = каталог с GAME/)
+# 1. Audit the whole project (project root = folder that contains GAME/)
 cd <PROJECT_ROOT>
 python3 ${PLUGIN_ROOT}/tools/dsh_mcp_godot.py --audit
 python3 ${PLUGIN_ROOT}/tools/dsh_mcp_godot.py --audit GAME/scenes
 
-# 2. Авто-фикс load_steps и пост-хук после программной правки .gd
+# 2. Fix load_steps after editing a scene, then run the post-hook on a script
 python3 ${PLUGIN_ROOT}/tools/dsh_mcp_godot.py --fix-load-steps GAME/scenes/room.tscn
 python3 ${PLUGIN_ROOT}/tools/post_write_guard.py GAME/scripts/ui/tactical_hud.gd
 
-# 3. Свежие баги последней сессии + урок в базе знаний
+# 3. Fresh bugs from the last session, then a lesson in the knowledge base
 python3 ${PLUGIN_ROOT}/tools/dsh_mcp_godot.py --bugs
-python3 ${PLUGIN_ROOT}/tools/dsh_mcp_godot.py --lesson "сигналы с разным числом аргументов -> лямбда func(_src: Variant = null)"
+python3 ${PLUGIN_ROOT}/tools/dsh_mcp_godot.py --lesson "signals with different arg counts -> lambda func(_src: Variant = null)"
 
-# 4. Поиск по лору и базе знаний
-python3 ${PLUGIN_ROOT}/tools/dsh_mcp_godot.py --search "пауза"
+# 4. Search the lore and knowledge base
+python3 ${PLUGIN_ROOT}/tools/dsh_mcp_godot.py --search "pause"
 
-# 5. Blender: проверка, заготовка, сборка .glb
+# 5. Blender: check, scaffold, build .glb
 python3 ${PLUGIN_ROOT}/tools/dsh_mcp_blender.py --check
 python3 ${PLUGIN_ROOT}/tools/dsh_mcp_blender.py --scaffold barrel
-# дописать геометрию в GAME/assets/models/barrel_gen.py
+# add the geometry in GAME/assets/models/barrel_gen.py
 python3 ${PLUGIN_ROOT}/tools/dsh_mcp_blender.py --script GAME/assets/models/barrel_gen.py --out barrel.glb
 
-# 6. MCP-режим (stdio JSON-RPC 2.0) — DSH поднимает его из plugin.json сам:
+# 6. MCP mode (stdio JSON-RPC 2.0) - DeepSeek Harness starts it from plugin.json
 python3 ${PLUGIN_ROOT}/tools/dsh_mcp_godot.py --mcp
 ```
 
-Путь к корню потребляющего проекта инструменты определяют так:
-`DSH_PROJECT_ROOT` → поиск каталога с `GAME/` вверх от CWD → `.`. Проектные пути
-(`GAME/`, `00_PROJECT_MANAGEMENT/`, `06_PRODUCTION/orchestrator/logs/`) — это раскладка
-потребляющего проекта, а не плагина.
+The plugin finds the project root like this: DSH_PROJECT_ROOT, then search up
+from the current folder for a directory with GAME/, then the current folder.
 
-## Ограничения
+## Limits
 
-- Не трогает `.env`, `00_PROJECT_MANAGEMENT/`, `08_AI_ORCHESTRATION/` (вне write_paths пакета).
-- Чтение логов ограничено последней сессией после последнего `[BOOT]`; `last_godot_run.log` может отсутствовать (это норма).
-- `--fix` / пост-хук пишут только в `.gd`-файлы проекта.
-- `--scaffold` не перезаписывает существующий генератор; мост пишет только в `GAME/assets/models/`.
+- It does not touch .env, 00_PROJECT_MANAGEMENT/, 08_AI_ORCHESTRATION/.
+- Log reading covers only the last session after the last [BOOT];
+  last_godot_run.log may be missing - that is normal.
+- --fix and the post-hook only write to .gd files of the project.
+- --scaffold never overwrites an existing generator; the bridge only writes
+  into GAME/assets/models/.
 
-## Структура репозитория
+## Repository layout
 
 ```
 godot-dsh-suite/
-├── plugin.json                  # манифест (относительные пути)
-├── README.md                    # этот файл
-├── .dsh-plugin/index.json       # маркетплейс-индекс (не обязателен для локальной установки)
-├── commands/                    # /audit-game /fix-log /next-task /make-3d
-├── skills/                      # godot-static-guard, godot-runtime-debugger, blender-3d-generator
-├── tools/                       # dsh_mcp_godot.py, post_write_guard.py, dsh_mcp_blender.py
-└── knowledge/                   # справочники Godot 4.8 (KNOWLEDGE_BASE)
+|-- plugin.json   # manifest (relative ${PLUGIN_ROOT} paths)
+|-- README.md     # this file (English)
+|-- README.ru.md  # Russian version
+|-- LICENSE       # MIT
+|-- commands/     # /audit-game /fix-log /next-task /make-3d
+|-- skills/       # godot-static-guard, godot-runtime-debugger, blender-3d-generator
+|-- tools/        # dsh_mcp_godot.py, post_write_guard.py, dsh_mcp_blender.py
+`-- knowledge/    # Godot 4.8 reference books from the project KB
 ```

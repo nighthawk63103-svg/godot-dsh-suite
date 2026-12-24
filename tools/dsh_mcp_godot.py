@@ -65,6 +65,9 @@ RULES = {
     "MODULATE_ON_NODE3D": "свойство modulate есть только у CanvasItem (2D/Control); у Node3D/CharacterBody3D его нет - обращение даёт Parse Error в Godot 4.8",
     "MISSING_PRELOAD_CONST": "class_name из другого .gd использован в const-инициализаторе без локального const X = preload(\"res://...X.gd\") (глобальная регистрация может не успеть при загрузке скрипта)",
     "AUDIOSERVER_GET_BUS_MUTE": "AudioServer.get_bus_mute() не существует в Godot 4.8 - используй AudioServer.is_bus_mute()",
+    "TRES_MISSING_EXT_RESOURCE": "в .tres-ресурсе со script_class отсутствует секция [ext_resource] со ссылкой на скрипт (урок: байки bylichka_group_b/c - Parse Error Unexpected end of file после патча заголовка; нужен живой путь скрипта + [resource] без лишней строки uid=)",
+    "TRES_MISSING_RESOURCE": "в .tres отсутствует секция [resource] с полями ресурса",
+    "TRES_STRAY_UID_LINE": "в .tres лишняя строка uid= после заголовка [gd_resource] - Godot 4.8 даёт Parse Error Unexpected end of file; uid пишется только внутри заголовка",
 }
 
 _DEPRECATED_PATTERNS = [
@@ -86,6 +89,8 @@ _RE_GD_RESOURCE = re.compile(r"^\[gd_resource", re.MULTILINE)
 _RE_RES_HEADER = re.compile(r"^\[gd_(scene|resource)[^\n]*", re.MULTILINE)
 
 RULES["TRES_MISSING_HEADER"] = "в .tres отсутствует заголовок [gd_resource ...] (формат Godot 4.4: uid= отдельной строкой не заменяет заголовок; нужен [gd_resource type=... load_steps=N])"
+RULES["DUPLICATE_FUNC_NAME"] = "дубликат func name( в одном .gd: Godot 4 даёт Parse Error «has the same name as a previously declared function» — объединить тела или переименовать дубликат (урок TASK-042-dupfunc)"
+RULES["PACKED_STRING_ARRAY_VARIADIC"] = "PackedStringArray со строковыми аргументами без [] - конструктор Godot 4 принимает Array, а не variadic-строки; писать PackedStringArray с массивом в квадратных скобках (урок TASK-042-packed)"
 
 
 def _collect_tres_files(root: Path, target: Optional[Path]) -> List[Path]:
@@ -208,6 +213,8 @@ _RE_MODULATE_SELF = re.compile(r"^[ \t]*\bmodulate\b\s*[=.]")
 _RE_AUDIO_GET_MUTE = re.compile(r"AudioServer\.get_bus_mute\s*\(")
 _RE_CONST_ENUM_LINE = re.compile(r"^[ \t]*(const|enum)\b")
 _RE_PRELOAD_CONST_NAME = re.compile(r"const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*preload\s*\(")
+_RE_FUNC_DECL = re.compile(r"^[ \t]*(?:static\s+)?func\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_RE_PACKED_VARIADIC = re.compile(r"PackedStringArray\s*\(\s*[\"\']")
 _CANVAS_ITEM_EXTENDS = {"CanvasItem", "Control", "Node2D", "Label3D", "Sprite2D", "Line2D", "Polygon2D", "TouchScreenButton", "CenterContainer", "PanelContainer", "VBoxContainer", "HBoxContainer", "MarginContainer", "ScrollContainer", "TextureRect", "ColorRect", "Label", "Button", "Panel"}
 
 
@@ -314,6 +321,7 @@ def godot_static_audit(project_root: Optional[str] = None, target: Optional[str]
         local_preloads = set(_RE_PRELOAD_CONST_NAME.findall(text))
         lines = text.splitlines()
         in_const_block = False
+        func_names: Dict[str, int] = {}
         for i, line in enumerate(lines, start=1):
             stripped = line.strip()
             if stripped.startswith("const ") and "=" in stripped:
@@ -338,6 +346,19 @@ def godot_static_audit(project_root: Optional[str] = None, target: Optional[str]
                 findings.append({"file": rel, "line": i, "rule": "MIXED_INDENT",
                                  "message": "смешанный отступ (табы + пробелы)",
                                  "fix": "оставить только табуляцию"})
+            mfn = _RE_FUNC_DECL.match(line)
+            if mfn:
+                fname = mfn.group(1)
+                if fname in func_names:
+                    findings.append({"file": rel, "line": i, "rule": "DUPLICATE_FUNC_NAME",
+                                     "message": RULES["DUPLICATE_FUNC_NAME"] + f": 'func {fname}(' повторное объявление (первое на строке {func_names[fname]})",
+                                     "fix": f"объединить тела или переименовать дубликат func {fname}()"})
+                else:
+                    func_names[fname] = i
+            if _RE_PACKED_VARIADIC.search(line):
+                findings.append({"file": rel, "line": i, "rule": "PACKED_STRING_ARRAY_VARIADIC",
+                                 "message": RULES["PACKED_STRING_ARRAY_VARIADIC"] + f": '{line.strip()}'",
+                                 "fix": "обернуть аргументы в квадратные скобки: PackedStringArray([\"...\"]) (урок TASK-042-packed)"})
             # Антипаттерн 1: modulate у Node3D/CharacterBody3D (есть только у CanvasItem)
             if extends_class and extends_class not in _CANVAS_ITEM_EXTENDS and _RE_MODULATE_SELF.match(line):
                 findings.append({"file": rel, "line": i, "rule": "MODULATE_ON_NODE3D",
@@ -407,6 +428,7 @@ def godot_static_audit(project_root: Optional[str] = None, target: Optional[str]
                              "message": "не удалось прочитать файл", "fix": None})
             continue
         _check_load_steps(text, rel, findings)
+        _check_tres_sections(text, rel, findings)
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return {
@@ -418,6 +440,28 @@ def godot_static_audit(project_root: Optional[str] = None, target: Optional[str]
         "findings": findings,
         "elapsed_ms": round(elapsed_ms, 1),
     }
+
+
+def _check_tres_sections(text: str, rel: str, findings: List[Dict[str, Any]]) -> None:
+    """Сверяет структуру .tres: наличие [ext_resource] (для script_class-ресурсов),
+    секции [resource] и отсутствие лишней строки uid= после заголовка."""
+    lines = text.splitlines()
+    has_resource = any(l.strip() == '[resource]' for l in lines)
+    has_ext = bool(_RE_EXT_RES.search(text))
+    header_script_class = bool(_RE_RES_HEADER.search(text)) and 'script_class=' in lines[0] if lines else False
+    stray_uid = any(l.startswith('uid=') for l in lines[1:])
+    if not has_resource:
+        findings.append({'file': rel, 'line': 0, 'rule': 'TRES_MISSING_RESOURCE',
+                         'message': RULES['TRES_MISSING_RESOURCE'],
+                         'fix': 'добавить секцию [resource] со всеми полями ресурса'})
+    if header_script_class and not has_ext:
+        findings.append({'file': rel, 'line': 0, 'rule': 'TRES_MISSING_EXT_RESOURCE',
+                         'message': RULES['TRES_MISSING_EXT_RESOURCE'],
+                         'fix': 'добавить [ext_resource type="Script" path="res://scripts/.../<script>.gd" id="1"] с реальным путём скрипта'})
+    if stray_uid:
+        findings.append({'file': rel, 'line': 2, 'rule': 'TRES_STRAY_UID_LINE',
+                         'message': RULES['TRES_STRAY_UID_LINE'],
+                         'fix': 'удалить строку uid= (оставить uid только в заголовке [gd_resource ... uid=...] при необходимости)'})
 
 
 def _check_load_steps(text: str, rel: str, findings: List[Dict[str, Any]]) -> None:
@@ -546,6 +590,47 @@ def search_lore_and_kb(query: str, max_results: int = 50) -> Dict[str, Any]:
 # Фикс .gd (используется post_write_guard.py)
 # --------------------------------------------------------------------------
 
+
+def _fix_packed_variadic_line(line: str) -> Tuple[str, bool]:
+    """Оборачивает аргументы PackedStringArray("a", "b") в [...] (построчно,
+    только когда сразу после '(' идёт строковый литерал и нет '[' верхнего уровня)."""
+    m = re.search(r"PackedStringArray\s*\(", line)
+    if not m:
+        return line, False
+    start = m.end()
+    depth, i, n = 1, start, len(line)
+    in_str = None
+    while i < n and depth > 0:
+        c = line[i]
+        if in_str:
+            if c == "\\":
+                i += 2
+                continue
+            if c == in_str:
+                in_str = None
+            i += 1
+            continue
+        if c in ('"', "'"):
+            in_str = c
+            i += 1
+            continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                break
+        elif c == "[":
+            return line, False
+        i += 1
+    if depth != 0:
+        return line, False
+    inner = line[start:i]
+    if not re.search(r'["\']', inner):
+        return line, False
+    return line[:start] + "[" + inner + "]" + line[i:], True
+
+
 def fix_gd_source(text: str) -> Tuple[str, List[str]]:
     """Заменяет ведущие группы по 4 пробела на табуляцию и чистит var x := вне const."""
     applied: List[str] = []
@@ -558,6 +643,11 @@ def fix_gd_source(text: str) -> Tuple[str, List[str]]:
         # 1) ведущие 4-пробельные группы -> табы
         new_line = re.sub(r"(?m)^(?: {4})+",
                           lambda m: "\t" * (len(m.group(0)) // 4), line)
+        # 1b) PackedStringArray("a", "b") -> PackedStringArray(["a", "b"])
+        pv_line, pv_changed = _fix_packed_variadic_line(new_line)
+        if pv_changed:
+            applied.append("PackedStringArray(args) -> PackedStringArray([args])")
+            new_line = pv_line
         if new_line != line:
             applied.append("space-indent->tab")
         # 2) var x := вне const -> var x =
@@ -608,7 +698,7 @@ def append_lesson(text: str) -> Dict[str, Any]:
 # --------------------------------------------------------------------------
 
 _MCP_TOOLS = [
-    {"name": "godot_static_audit", "description": "Статический аудит GAME/**/*.gd и GAME/**/*.tscn: var := из Variant, устаревшие has_tree/billboard_mode/initial_speed_min, дубликаты class_name, пробельные отступы вместо табов, баланс скобок, load_steps в .tscn, modulate у Node3D (есть только у CanvasItem), class_name в const-инициализаторе без const X = preload(...), AudioServer.get_bus_mute() -> is_bus_mute().",
+    {"name": "godot_static_audit", "description": "Статический аудит GAME/**/*.gd, GAME/**/*.tscn и GAME/**/*.tres: var := из Variant, устаревшие has_tree/billboard_mode/initial_speed_min/max и initial_scale_min/max, дубликаты class_name, дубликаты func name( в одном .gd (DUPLICATE_FUNC_NAME), PackedStringArray со строковыми аргументами без квадратных скобок (PACKED_STRING_ARRAY_VARIADIC), пробельные/смешанные отступы, баланс скобок, load_steps в .tscn/.tres (1 + ext_resource + sub_resource), структура .tres (секции [ext_resource] с живым путём скрипта для script_class-ресурсов и [resource] со всеми полями, без stray-строки uid= после заголовка; TRES_MISSING_EXT_RESOURCE/TRES_MISSING_RESOURCE/TRES_STRAY_UID_LINE), modulate у Node3D (есть только у CanvasItem), class_name в const-инициализаторе без const X = preload(...), AudioServer.get_bus_mute() -> is_bus_mute().",
      "inputSchema": {"type": "object", "properties": {"project_root": {"type": "string"}, "target": {"type": "string"}},
                      "additionalProperties": True}},
     {"name": "read_latest_game_bugs", "description": "Читает только последнюю сессию (после последнего [BOOT]) из game_runtime.log и last_godot_run.log; выводит только ERROR, SCRIPT ERROR и [WARN_DEAD_FEATURE].",
