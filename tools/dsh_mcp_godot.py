@@ -1,0 +1,732 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+dsh_mcp_godot.py - локальный MCP-сервер (stdio JSON-RPC) и CLI-утилита
+статического аудита Godot-проекта DeepSeek Harness (DSH).
+
+Режимы:
+  * CLI:  --audit [path] | --bugs | --search "запрос" | --fix <file.gd> |
+          --lesson "текст" | --selftest | --mcp
+  * MCP:  stdio JSON-RPC 2.0 (newline-delimited), инструменты:
+          godot_static_audit, read_latest_game_bugs, search_lore_and_kb
+
+Правила: 03_TECHNICAL_ARCHITECTURE/KNOWLEDGE_BASE/01_GODOT4_PITFALLS.md (п.4, п.7),
+04_LESSONS_LEARNED.md (TASK-037-fix1/fix2, TASK-033-fix4).
+Покрытие пакета: копируется в каждый новый проект (05_DEVELOPMENT_BLUEPRINT.md, п.3).
+Оптимизация: один проход по каждому файлу (чтение .gd один раз), ~0.1 c на GAME/.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+# --------------------------------------------------------------------------
+# Пути проекта
+# --------------------------------------------------------------------------
+
+def resolve_project_root() -> Path:
+    env = os.environ.get("DSH_PROJECT_ROOT", "").strip()
+    if env:
+        root = Path(env).resolve()
+        if (root / "GAME").is_dir():
+            return root
+    here = Path(__file__).resolve()
+    for cand in [here.parents[2], here.parents[1], here.parents[0]]:
+        if (cand / "GAME").is_dir() and (cand / "03_TECHNICAL_ARCHITECTURE").is_dir():
+            return cand
+    return here.parents[2]
+
+
+ROOT = resolve_project_root()
+GAME_DIR = ROOT / "GAME"
+LOG_DIR = ROOT / "06_PRODUCTION" / "orchestrator" / "logs"
+LORE_DIRS = [
+    ROOT / "02_WORLD_DESIGN",
+    ROOT / "03_TECHNICAL_ARCHITECTURE" / "KNOWLEDGE_BASE",
+]
+LESSONS_FILE = ROOT / "03_TECHNICAL_ARCHITECTURE" / "KNOWLEDGE_BASE" / "04_LESSONS_LEARNED.md"
+
+RULES = {
+    "VAR_INFERRED": "var x := из нетипизированного Variant (INFERRED_DECLARATION 4.8): заменить на 'var x = ...' или явный тип (01_GODOT4_PITFALLS п.4)",
+    "DEPRECATED_API": "устаревший API Godot 4.8 (has_tree / billboard_mode / initial_speed_min/max / initial_scale_min/max)",
+    "DUPLICATE_CLASS_NAME": "class_name объявлен более чем в одном файле (глобальная регистрация дублируется)",
+    "SPACE_INDENT": "пробельный отступ вместо табуляции (ведущая группа из 4+ пробелов)",
+    "MIXED_INDENT": "смешанный отступ (табы + пробелы) в начале строки",
+    "BRACKET_BALANCE": "несбалансированные скобки () [] {} вне строк и комментариев",
+    "LOAD_STEPS_MISMATCH": "load_steps в .tscn != 1 + ext_resource + sub_resource",
+    "LOAD_STEPS_MISSING": "в .tscn отсутствует load_steps",
+    "MODULATE_ON_NODE3D": "свойство modulate есть только у CanvasItem (2D/Control); у Node3D/CharacterBody3D его нет - обращение даёт Parse Error в Godot 4.8",
+    "MISSING_PRELOAD_CONST": "class_name из другого .gd использован в const-инициализаторе без локального const X = preload(\"res://...X.gd\") (глобальная регистрация может не успеть при загрузке скрипта)",
+    "AUDIOSERVER_GET_BUS_MUTE": "AudioServer.get_bus_mute() не существует в Godot 4.8 - используй AudioServer.is_bus_mute()",
+}
+
+_DEPRECATED_PATTERNS = [
+    "has_tree(",
+    "billboard_mode",
+    "initial_speed_min",
+    "initial_speed_max",
+    "initial_scale_min",
+    "initial_scale_max",
+]
+
+_RE_VAR_INFERRED = re.compile(r"^[ \t]*var\s+[A-Za-z_][A-Za-z0-9_]*\s*:=")
+_RE_CLASS_NAME = re.compile(r"^[ \t]*class_name\s+([A-Za-z_][A-Za-z0-9_]*)")
+_RE_LOAD_STEPS = re.compile(r"load_steps=([0-9]+)")
+_RE_EXT_RES = re.compile(r"^\s*\[ext_resource", re.MULTILINE)
+_RE_SUB_RES = re.compile(r"^\s*\[sub_resource", re.MULTILINE)
+_RE_GD_SCENE = re.compile(r"^\[gd_scene", re.MULTILINE)
+_RE_GD_RESOURCE = re.compile(r"^\[gd_resource", re.MULTILINE)
+_RE_RES_HEADER = re.compile(r"^\[gd_(scene|resource)[^\n]*", re.MULTILINE)
+
+RULES["TRES_MISSING_HEADER"] = "в .tres отсутствует заголовок [gd_resource ...] (формат Godot 4.4: uid= отдельной строкой не заменяет заголовок; нужен [gd_resource type=... load_steps=N])"
+
+
+def _collect_tres_files(root: Path, target: Optional[Path]) -> List[Path]:
+    if target is not None:
+        if target.is_file() and target.suffix == ".tres":
+            return [target]
+        if target.is_dir():
+            out: List[Path] = []
+            for r, _d, fs in os.walk(target):
+                for fn in fs:
+                    p = Path(r) / fn
+                    if p.suffix == ".tres":
+                        out.append(p)
+            return out
+        return []
+    out = []
+    for r, dirs, fs in os.walk(root / "GAME"):
+        dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", ".godot")]
+        for fn in fs:
+            p = Path(r) / fn
+            if p.suffix == ".tres":
+                out.append(p)
+    return out
+
+
+def _detect_script_class(text: str) -> str:
+    m = re.search(r'script_class="([^"]+)"', text)
+    return m.group(1) if m else ""
+
+
+def _uid_value(text: str) -> str:
+    m = re.search(r'^uid="([^"]+)"', text, re.MULTILINE)
+    return m.group(1) if m else ""
+
+
+def fix_load_steps_file(path: str, write_back: bool = True) -> Dict[str, Any]:
+    """Пересчитывает load_steps = 1 + ext_resource + sub_resource в .tscn/.tres.
+    Для .tres без заголовка [gd_resource] и первой строкой uid=... собирает корректный
+    заголовок [gd_resource type="Resource" script_class="..." load_steps=N format=3 uid="..."]."""
+    p = Path(path).resolve() if os.path.isabs(path) else (ROOT / path).resolve()
+    if p.suffix not in (".tscn", ".tres"):
+        return {"ok": False, "error": "файл не .tscn/.tres: " + str(p)}
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        return {"ok": False, "error": "не читается: " + str(e)}
+    ext_n = len(_RE_EXT_RES.findall(text))
+    sub_n = len(_RE_SUB_RES.findall(text))
+    expected = 1 + ext_n + sub_n
+    lines = text.splitlines()
+    changed = False
+    rule = None
+    detail = None
+    header_idx = -1
+    for i, ln in enumerate(lines):
+        if ln.startswith("[gd_scene") or ln.startswith("[gd_resource"):
+            header_idx = i
+            break
+    if header_idx >= 0:
+        ln = lines[header_idx]
+        m = _RE_LOAD_STEPS.search(ln)
+        if m:
+            actual = int(m.group(1))
+            if actual != expected:
+                lines[header_idx] = _RE_LOAD_STEPS.sub("load_steps=%d" % expected, ln)
+                changed = True
+                rule = "LOAD_STEPS_MISMATCH"
+                detail = "load_steps=%d -> %d" % (actual, expected)
+        else:
+            tag = "[gd_scene" if ln.startswith("[gd_scene") else "[gd_resource"
+            lines[header_idx] = ln.rstrip() + " load_steps=%d" % expected
+            changed = True
+            rule = "LOAD_STEPS_MISSING"
+            detail = "добавлен load_steps=%d в %s" % (expected, tag)
+    elif p.suffix == ".tres" and lines and lines[0].startswith('uid="'):
+        script_class = _detect_script_class(text)
+        uid = _uid_value(text)
+        header = '[gd_resource type="Resource"'
+        if script_class:
+            header += ' script_class="%s"' % script_class
+        header += ' load_steps=%d format=3' % expected
+        if uid:
+            header += ' uid="%s"' % uid
+        header += "]"
+        lines.insert(0, header)
+        changed = True
+        rule = "LOAD_STEPS_MISSING"
+        detail = "добавлен заголовок [gd_resource ... load_steps=%d] (tres без заголовка)" % expected
+    if not changed:
+        return {"ok": True, "file": _rel(p), "changed": False, "rule": None, "detail": None}
+    if write_back:
+        try:
+            p.write_text("\n".join(lines), encoding="utf-8")
+        except OSError as e:
+            return {"ok": False, "error": "не записывается: " + str(e)}
+    audit = godot_static_audit(target=str(p))
+    return {"ok": True, "file": _rel(p), "changed": True, "rule": rule, "detail": detail,
+            "audit_findings": audit["findings_count"], "audit": audit}
+
+
+def fix_load_steps(project_root: Optional[str] = None, target: Optional[str] = None) -> Dict[str, Any]:
+    root = Path(project_root).resolve() if project_root else ROOT
+    p = Path(target).resolve() if target and os.path.isabs(target) else (root / target) if target else (root / "GAME")
+    files = _collect_tscn_files(root, p) + _collect_tres_files(root, p)
+    results: List[Dict[str, Any]] = []
+    changed = 0
+    for fp in files:
+        res = fix_load_steps_file(str(fp), write_back=True)
+        results.append(res)
+        if res.get("changed"):
+            changed += 1
+    return {"ok": True, "tool": "fix_load_steps", "root": str(root), "target": str(p),
+            "files": len(results), "changed": changed, "results": results}
+_RE_LEADING_SPACES = re.compile(r"^( {4,})")
+_RE_MIXED_INDENT = re.compile(r"^(\t+)( +)")
+_RE_STRING_OR_COMMENT = re.compile(r'''#.*$|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\$(?:"[^"]*"|'[^']*')''', re.MULTILINE)
+_RE_FIX_VAR = re.compile(r"^(\s*var\s+[A-Za-z_][A-Za-z0-9_]*)\s*:=\s*")
+_RE_EXTENDS = re.compile(r"^[ \t]*extends\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
+_RE_MODULATE_SELF = re.compile(r"^[ \t]*\bmodulate\b\s*[=.]")
+_RE_AUDIO_GET_MUTE = re.compile(r"AudioServer\.get_bus_mute\s*\(")
+_RE_CONST_ENUM_LINE = re.compile(r"^[ \t]*(const|enum)\b")
+_RE_PRELOAD_CONST_NAME = re.compile(r"const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*preload\s*\(")
+_CANVAS_ITEM_EXTENDS = {"CanvasItem", "Control", "Node2D", "Label3D", "Sprite2D", "Line2D", "Polygon2D", "TouchScreenButton", "CenterContainer", "PanelContainer", "VBoxContainer", "HBoxContainer", "MarginContainer", "ScrollContainer", "TextureRect", "ColorRect", "Label", "Button", "Panel"}
+
+
+def _strip_code(s: str) -> str:
+    """Убирает комментарии и строковые литералы для проверки баланса скобок."""
+    return _RE_STRING_OR_COMMENT.sub(" ", s)
+
+
+def _rel(p: Path) -> str:
+    try:
+        return str(p.relative_to(ROOT))
+    except ValueError:
+        return str(p)
+
+
+def _res_path(rel: str) -> str:
+    """GAME/scripts/x.gd -> res://scripts/x.gd (путь для preload в GDScript)."""
+    if rel.startswith("GAME/"):
+        return "res://" + rel[len("GAME/"):]
+    return "res://" + rel
+
+
+def _collect_gd_files(root: Path, target: Optional[Path]) -> List[Path]:
+    if target is not None:
+        if target.is_file() and target.suffix == ".gd":
+            return [target]
+        if target.is_dir():
+            out: List[Path] = []
+            for r, _d, fs in os.walk(target):
+                for fn in fs:
+                    p = Path(r) / fn
+                    if p.suffix == ".gd":
+                        out.append(p)
+            return out
+        return []
+    out = []
+    for r, dirs, fs in os.walk(root / "GAME"):
+        dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", ".godot")]
+        for fn in fs:
+            p = Path(r) / fn
+            if p.suffix == ".gd":
+                out.append(p)
+    return out
+
+
+def _collect_tscn_files(root: Path, target: Optional[Path]) -> List[Path]:
+    if target is not None:
+        if target.is_file() and target.suffix == ".tscn":
+            return [target]
+        if target.is_dir():
+            out: List[Path] = []
+            for r, _d, fs in os.walk(target):
+                for fn in fs:
+                    p = Path(r) / fn
+                    if p.suffix == ".tscn":
+                        out.append(p)
+            return out
+        return []
+    out = []
+    for r, dirs, fs in os.walk(root / "GAME"):
+        dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", ".godot")]
+        for fn in fs:
+            p = Path(r) / fn
+            if p.suffix == ".tscn":
+                out.append(p)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Аудит (один проход на файл)
+# --------------------------------------------------------------------------
+
+def godot_static_audit(project_root: Optional[str] = None, target: Optional[str] = None) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    root = Path(project_root).resolve() if project_root else ROOT
+    findings: List[Dict[str, Any]] = []
+    emitted_dup_names: set = set()
+    scanned = {"gd": 0, "tscn": 0, "tres": 0}
+
+    files_gd = _collect_gd_files(root, Path(target).resolve() if target and os.path.isabs(target) else (root / target) if target else None)
+    files_tscn = _collect_tscn_files(root, Path(target).resolve() if target and os.path.isabs(target) else (root / target) if target else None)
+    files_tres = _collect_tres_files(root, Path(target).resolve() if target and os.path.isabs(target) else (root / target) if target else None)
+
+    # 1) .gd - один проход: class_name реестр + построчные проверки + баланс скобок
+    class_names: Dict[str, List[str]] = {}
+    for p in files_gd:
+        rel = _rel(p)
+        scanned["gd"] += 1
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            findings.append({"file": rel, "line": 0, "rule": "BRACKET_BALANCE",
+                             "message": "не удалось прочитать файл", "fix": None})
+            continue
+        own_class = ""
+        for m in _RE_CLASS_NAME.finditer(text):
+            name = m.group(1)
+            class_names.setdefault(name, []).append(rel)
+            own_class = name
+        extends_class = ""
+        mext = _RE_EXTENDS.search(text)
+        if mext:
+            extends_class = mext.group(1)
+        local_preloads = set(_RE_PRELOAD_CONST_NAME.findall(text))
+        lines = text.splitlines()
+        in_const_block = False
+        for i, line in enumerate(lines, start=1):
+            stripped = line.strip()
+            if stripped.startswith("const ") and "=" in stripped:
+                in_const_block = True
+            if not in_const_block and _RE_VAR_INFERRED.match(line):
+                findings.append({"file": rel, "line": i, "rule": "VAR_INFERRED",
+                                 "message": RULES["VAR_INFERRED"],
+                                 "fix": "var x = ... или явный тип var x: Type = ..."})
+            for pat in _DEPRECATED_PATTERNS:
+                if pat in line:
+                    findings.append({"file": rel, "line": i, "rule": "DEPRECATED_API",
+                                     "message": f"{RULES['DEPRECATED_API']}: '{pat}'",
+                                     "fix": "см. 01_GODOT4_PITFALLS п.7 (billboard = BaseMaterial3D.BILLBOARD_ENABLED; initial_velocity_min/max; scale_min/max)"})
+                    break
+            msp = _RE_LEADING_SPACES.match(line)
+            if msp:
+                findings.append({"file": rel, "line": i, "rule": "SPACE_INDENT",
+                                 "message": f"ведущий отступ из {len(msp.group(1))} пробелов вместо табуляции",
+                                 "fix": "заменить каждые 4 пробела на табуляцию (post_write_guard.py)"})
+            mmx = _RE_MIXED_INDENT.match(line)
+            if mmx:
+                findings.append({"file": rel, "line": i, "rule": "MIXED_INDENT",
+                                 "message": "смешанный отступ (табы + пробелы)",
+                                 "fix": "оставить только табуляцию"})
+            # Антипаттерн 1: modulate у Node3D/CharacterBody3D (есть только у CanvasItem)
+            if extends_class and extends_class not in _CANVAS_ITEM_EXTENDS and _RE_MODULATE_SELF.match(line):
+                findings.append({"file": rel, "line": i, "rule": "MODULATE_ON_NODE3D",
+                                 "message": RULES["MODULATE_ON_NODE3D"] + f" (extends {extends_class})",
+                                 "fix": "удалить присваивание modulate; скрытие - visible = false (урок TASK-038-godot48)"})
+            # Антипаттерн 3: AudioServer.get_bus_mute() не существует в Godot 4.8
+            if _RE_AUDIO_GET_MUTE.search(line):
+                findings.append({"file": rel, "line": i, "rule": "AUDIOSERVER_GET_BUS_MUTE",
+                                 "message": RULES["AUDIOSERVER_GET_BUS_MUTE"],
+                                 "fix": "AudioServer.is_bus_mute(idx)"})
+        # Антипаттерн 2: class_name из другого .gd в const-инициализаторе без локального preload
+        in_const_block2 = False
+        for i2, line2 in enumerate(lines, start=1):
+            stripped2 = line2.strip()
+            if stripped2.startswith("const ") and "=" in stripped2:
+                in_const_block2 = True
+            if not in_const_block2:
+                continue
+            code2 = _strip_code(line2)
+            for name, locs in class_names.items():
+                if own_class and name == own_class:
+                    continue
+                if name in local_preloads or not locs:
+                    continue
+                import re as _re
+                if _re.search(r"\b" + _re.escape(name) + r"\b", code2):
+                    first_loc = locs[0]
+                    findings.append({"file": rel, "line": i2, "rule": "MISSING_PRELOAD_CONST",
+                                     "message": RULES["MISSING_PRELOAD_CONST"] + f": '{name}' (объявлен в {first_loc})",
+                                     "fix": 'добавить в начало файла: const ' + name + ' = preload("' + _res_path(first_loc) + '")'})
+                    break
+        dup_names = {n: locs for n, locs in class_names.items() if len(locs) > 1}
+        for name, locs in dup_names.items():
+            if name not in emitted_dup_names and rel in locs:
+                emitted_dup_names.add(name)
+                findings.append({"file": rel, "line": 0, "rule": "DUPLICATE_CLASS_NAME",
+                                 "message": f"class_name {name} объявлен в нескольких файлах: {locs}",
+                                 "fix": "оставить class_name только в одном файле, в остальных - const X = preload(...)"})
+        code = _strip_code(text)
+        opens = code.count("(") + code.count("[") + code.count("{")
+        closes = code.count(")") + code.count("]") + code.count("}")
+        if opens != closes:
+            findings.append({"file": rel, "line": 0, "rule": "BRACKET_BALANCE",
+                             "message": f"открыто {opens}, закрыто {closes}",
+                             "fix": "проверить незакрытую скобку в последней правленной функции"})
+
+    # 2) .tscn - load_steps
+    for p in files_tscn:
+        rel = _rel(p)
+        scanned["tscn"] += 1
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            findings.append({"file": rel, "line": 0, "rule": "LOAD_STEPS_MISSING",
+                             "message": "не удалось прочитать файл", "fix": None})
+            continue
+        _check_load_steps(text, rel, findings)
+
+    # 3) .tres - load_steps (ресурсы боссов и баек, 01_GODOT4_PITFALLS / урок TASK-015)
+    for p in files_tres:
+        rel = _rel(p)
+        scanned["tres"] += 1
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            findings.append({"file": rel, "line": 0, "rule": "LOAD_STEPS_MISSING",
+                             "message": "не удалось прочитать файл", "fix": None})
+            continue
+        _check_load_steps(text, rel, findings)
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return {
+        "ok": True,
+        "tool": "godot_static_audit",
+        "project_root": str(root),
+        "scanned": scanned,
+        "findings_count": len(findings),
+        "findings": findings,
+        "elapsed_ms": round(elapsed_ms, 1),
+    }
+
+
+def _check_load_steps(text: str, rel: str, findings: List[Dict[str, Any]]) -> None:
+    """Проверяет load_steps в .tscn/.tres: заголовок [gd_scene]/[gd_resource] и
+    значение = 1 + ext_resource + sub_resource."""
+    m = _RE_LOAD_STEPS.search(text)
+    actual = int(m.group(1)) if m else None
+    ext_n = len(_RE_EXT_RES.findall(text))
+    sub_n = len(_RE_SUB_RES.findall(text))
+    expected = 1 + ext_n + sub_n
+    if actual is None:
+        if not _RE_GD_SCENE.search(text) and not _RE_GD_RESOURCE.search(text):
+            findings.append({"file": rel, "line": 0, "rule": "LOAD_STEPS_MISSING",
+                             "message": "в файле отсутствует load_steps и заголовок [gd_scene]/[gd_resource] (tres: нужен [gd_resource ... load_steps=N])",
+                             "fix": "добавить заголовок [gd_resource type=\"Resource\" script_class=\"...\" load_steps=%d format=3 uid=\"...\"]" % expected})
+        else:
+            findings.append({"file": rel, "line": 0, "rule": "LOAD_STEPS_MISSING",
+                             "message": "в файле отсутствует load_steps (ожидалось %d = 1 + ext_resource %d + sub_resource %d)" % (expected, ext_n, sub_n),
+                             "fix": "выставить load_steps = %d в заголовке [gd_scene]/[gd_resource]" % expected})
+        return
+    if actual != expected:
+        findings.append({"file": rel, "line": 0, "rule": "LOAD_STEPS_MISMATCH",
+                         "message": "load_steps=%d, ожидалось %d (1 + ext_resource %d + sub_resource %d)" % (actual, expected, ext_n, sub_n),
+                         "fix": "выставить load_steps = %d в заголовке [gd_scene]/[gd_resource] (урок TASK-015)" % expected})
+
+
+# --------------------------------------------------------------------------
+# Чтение последней сессии логов
+# --------------------------------------------------------------------------
+
+def _tail_after_last_boot(text: str) -> List[str]:
+    lines = text.splitlines()
+    last_boot = -1
+    for i, ln in enumerate(lines):
+        if "[BOOT]" in ln:
+            last_boot = i
+    if last_boot >= 0:
+        return lines[last_boot + 1:]
+    return lines
+
+
+def _is_bug_line(ln: str) -> bool:
+    u = ln.upper()
+    return ("ERROR" in u) or ("SCRIPT ERROR" in u) or ("[WARN_DEAD_FEATURE]" in u)
+
+
+def read_latest_game_bugs(log_dir: Optional[str] = None) -> Dict[str, Any]:
+    base = Path(log_dir).resolve() if log_dir else LOG_DIR
+    sources = ["game_runtime.log", "last_godot_run.log"]
+    bugs: List[Dict[str, Any]] = []
+    missing: List[str] = []
+    for name in sources:
+        p = base / name
+        if not p.is_file():
+            missing.append(name)
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            missing.append(name + " (unreadable)")
+            continue
+        session_lines = _tail_after_last_boot(text)
+        for i, ln in enumerate(session_lines, start=1):
+            if _is_bug_line(ln):
+                bugs.append({"source": name, "line": i, "text": ln.strip()})
+    return {
+        "ok": True,
+        "tool": "read_latest_game_bugs",
+        "log_dir": str(base),
+        "bugs_count": len(bugs),
+        "missing_logs": missing,
+        "bugs": bugs,
+    }
+
+
+# --------------------------------------------------------------------------
+# Поиск по лору и базе знаний
+# --------------------------------------------------------------------------
+
+_SEARCH_EXTS = {".md", ".txt", ".gd", ".json", ".jsonl", ".cfg", ".tscn", ".tres"}
+_SEARCH_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".godot", ".pytest_cache", ".pydeps"}
+
+
+def search_lore_and_kb(query: str, max_results: int = 50) -> Dict[str, Any]:
+    q = query.lower().strip()
+    words = [w for w in re.split(r"\s+", q) if w]
+    results: List[Dict[str, Any]] = []
+    if not words:
+        return {"ok": True, "tool": "search_lore_and_kb", "query": query,
+                "matches_count": 0, "matches": []}
+    for base in LORE_DIRS:
+        if not base.is_dir():
+            continue
+        for r, dirs, fs in os.walk(base):
+            dirs[:] = [d for d in dirs if d not in _SEARCH_SKIP_DIRS]
+            for fn in fs:
+                p = Path(r) / fn
+                if p.suffix.lower() not in _SEARCH_EXTS:
+                    continue
+                try:
+                    text = p.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                rel = _rel(p)
+                for i, line in enumerate(text.splitlines(), start=1):
+                    low = line.lower()
+                    tokens = re.findall(r"[A-Za-zА-Яа-я0-9_]+", low)
+
+                    def _word_hit(w: str) -> bool:
+                        if w in low:
+                            return True
+                        if len(w) >= 4:
+                            return any(t.startswith(w) or t.startswith(w[:4]) for t in tokens)
+                        return any(t.startswith(w) for t in tokens)
+
+                    if words and all(_word_hit(w) for w in words):
+                        results.append({"file": rel, "line": i, "snippet": line.strip()[:300]})
+                        if len(results) >= max_results:
+                            return {"ok": True, "tool": "search_lore_and_kb", "query": query,
+                                    "matches_count": len(results), "matches": results}
+    return {"ok": True, "tool": "search_lore_and_kb", "query": query,
+            "matches_count": len(results), "matches": results}
+
+
+# --------------------------------------------------------------------------
+# Фикс .gd (используется post_write_guard.py)
+# --------------------------------------------------------------------------
+
+def fix_gd_source(text: str) -> Tuple[str, List[str]]:
+    """Заменяет ведущие группы по 4 пробела на табуляцию и чистит var x := вне const."""
+    applied: List[str] = []
+    out: List[str] = []
+    in_const_block = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("const ") and "=" in stripped:
+            in_const_block = True
+        # 1) ведущие 4-пробельные группы -> табы
+        new_line = re.sub(r"(?m)^(?: {4})+",
+                          lambda m: "\t" * (len(m.group(0)) // 4), line)
+        if new_line != line:
+            applied.append("space-indent->tab")
+        # 2) var x := вне const -> var x =
+        if not in_const_block:
+            fixed = _RE_FIX_VAR.sub(r"\g<1> = ", new_line)
+            if fixed != new_line:
+                applied.append("var := -> var =")
+                new_line = fixed
+        out.append(new_line)
+    return "\n".join(out), applied
+
+
+def fix_gd_file(path: str, write_back: bool = True) -> Dict[str, Any]:
+    p = Path(path).resolve() if os.path.isabs(path) else (ROOT / path).resolve()
+    if p.suffix != ".gd":
+        return {"ok": False, "error": "файл не .gd: " + str(p)}
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        return {"ok": False, "error": f"не читается: {e}"}
+    new_text, applied = fix_gd_source(text)
+    changed = new_text != text
+    if changed and write_back:
+        try:
+            p.write_text(new_text, encoding="utf-8")
+        except OSError as e:
+            return {"ok": False, "error": f"не записывается: {e}"}
+    audit = godot_static_audit(target=str(p))
+    return {"ok": True, "file": _rel(p), "changed": changed,
+            "applied": applied, "audit_findings": audit["findings_count"],
+            "audit": audit}
+
+
+def append_lesson(text: str) -> Dict[str, Any]:
+    p = LESSONS_FILE
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M")
+        prev = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+        p.write_text(prev + f"\n- dsh_tools ({stamp}): {text}\n", encoding="utf-8")
+    except OSError as e:
+        return {"ok": False, "error": str(e)}
+    return {"ok": True, "lessons_file": _rel(p)}
+
+
+# --------------------------------------------------------------------------
+# MCP stdio (JSON-RPC 2.0, newline-delimited)
+# --------------------------------------------------------------------------
+
+_MCP_TOOLS = [
+    {"name": "godot_static_audit", "description": "Статический аудит GAME/**/*.gd и GAME/**/*.tscn: var := из Variant, устаревшие has_tree/billboard_mode/initial_speed_min, дубликаты class_name, пробельные отступы вместо табов, баланс скобок, load_steps в .tscn, modulate у Node3D (есть только у CanvasItem), class_name в const-инициализаторе без const X = preload(...), AudioServer.get_bus_mute() -> is_bus_mute().",
+     "inputSchema": {"type": "object", "properties": {"project_root": {"type": "string"}, "target": {"type": "string"}},
+                     "additionalProperties": True}},
+    {"name": "read_latest_game_bugs", "description": "Читает только последнюю сессию (после последнего [BOOT]) из game_runtime.log и last_godot_run.log; выводит только ERROR, SCRIPT ERROR и [WARN_DEAD_FEATURE].",
+     "inputSchema": {"type": "object", "properties": {"log_dir": {"type": "string"}}, "additionalProperties": True}},
+    {"name": "search_lore_and_kb", "description": "Ищет совпадения по 02_WORLD_DESIGN/ и 03_TECHNICAL_ARCHITECTURE/KNOWLEDGE_BASE/.",
+     "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "max_results": {"type": "number"}}, "required": ["query"], "additionalProperties": True}},
+]
+
+
+def _rpc_response(_id: Any, result: Any) -> str:
+    return json.dumps({"jsonrpc": "2.0", "id": _id, "result": result}, ensure_ascii=False)
+
+
+def _rpc_error(_id: Any, code: int, message: str) -> str:
+    return json.dumps({"jsonrpc": "2.0", "id": _id, "error": {"code": code, "message": message}}, ensure_ascii=False)
+
+
+def _dispatch(req: Dict[str, Any]) -> Optional[str]:
+    method = req.get("method")
+    _id = req.get("id")
+    params = req.get("params") or {}
+    if method == "initialize":
+        return _rpc_response(_id, {"protocolVersion": "2024-11-05",
+                                   "capabilities": {"tools": {}},
+                                   "serverInfo": {"name": "dsh-mcp-godot", "version": "1.0.0"}})
+    if method == "notifications/initialized":
+        return None
+    if method == "tools/list":
+        return _rpc_response(_id, {"tools": _MCP_TOOLS})
+    if method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name == "godot_static_audit":
+            res = godot_static_audit(project_root=args.get("project_root"), target=args.get("target"))
+        elif name == "read_latest_game_bugs":
+            res = read_latest_game_bugs(log_dir=args.get("log_dir"))
+        elif name == "search_lore_and_kb":
+            res = search_lore_and_kb(query=args.get("query", ""), max_results=int(args.get("max_results") or 50))
+        else:
+            return _rpc_error(_id, -32601, "unknown tool: %s" % name)
+        return _rpc_response(_id, {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]})
+    if _id is None:
+        return None
+    return _rpc_error(_id, -32601, "unknown method: %s" % method)
+
+
+def run_mcp_stdio() -> int:
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError:
+            print(_rpc_error(None, -32700, "parse error"), flush=True)
+            continue
+        resp = _dispatch(req)
+        if resp is not None:
+            print(resp, flush=True)
+    return 0
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="dsh_mcp_godot",
+                                     description="DSH: статический аудит Godot-проекта, чтение свежих багов из логов, поиск по лору/KB; stdio MCP-сервер.")
+    parser.add_argument("--audit", nargs="?", const="GAME", default=None, metavar="PATH",
+                        help="сканировать GAME/**/*.gd и **/*.tscn (или указанный путь)")
+    parser.add_argument("--bugs", action="store_true", help="только свежие ERROR/SCRIPT ERROR/[WARN_DEAD_FEATURE] из последней сессии логов")
+    parser.add_argument("--search", default=None, metavar="QUERY", help="поиск по 02_WORLD_DESIGN/ и KNOWLEDGE_BASE/")
+    parser.add_argument("--fix", default=None, metavar="FILE.gd", help="применить пост-фикс к .gd (пробелы->табы, var := -> var =) и показать аудит файла")
+    parser.add_argument("--lesson", default=None, metavar="TEXT", help="дописать урок в 04_LESSONS_LEARNED.md")
+    parser.add_argument("--selftest", action="store_true", help="аудит + баги + поиск на текущем проекте")
+    parser.add_argument("--mcp", action="store_true", help="принудительно запустить stdio MCP-сервер")
+    parser.add_argument("--fix-load-steps", nargs="?", const="GAME", default=None, metavar="PATH",
+                        help="пересчитать load_steps = 1 + ext_resource + sub_resource в .tscn/.tres (или указанный путь)")
+    args = parser.parse_args(argv)
+
+    if args.audit is not None:
+        res = godot_static_audit(target=None if args.audit == "GAME" else args.audit)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res["ok"] else 1
+    if args.bugs:
+        res = read_latest_game_bugs()
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+    if args.search is not None:
+        res = search_lore_and_kb(args.search)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+    if args.fix is not None:
+        res = fix_gd_file(args.fix)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res["ok"] else 1
+    if args.lesson is not None:
+        res = append_lesson(args.lesson)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res["ok"] else 1
+    if args.fix_load_steps is not None:
+        res = fix_load_steps(target=None if args.fix_load_steps == "GAME" else args.fix_load_steps)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res["ok"] else 1
+    if args.selftest:
+        out = {"audit": godot_static_audit(), "bugs": read_latest_game_bugs(),
+               "search": search_lore_and_kb("тактическая пауза", max_results=5)}
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    if args.mcp or not sys.stdin.isatty():
+        return run_mcp_stdio()
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
