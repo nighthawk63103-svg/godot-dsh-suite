@@ -1,29 +1,16 @@
 {
   "name": "godot-dsh-suite",
   "version": "1.0.0",
+  "private": true,
+  "type": "module",
   "description": "DSH-пакет статического аудита и автосборки Godot 4.8: dsh_mcp_godot.py (--audit/--bugs/--search/--fix/--lesson/--fix-load-steps/--mcp), post_write_guard.py, dsh_mcp_blender.py; MCP-сервер godot-dsh-tools (stdio JSON-RPC 2.0); скиллы godot-static-guard/godot-runtime-debugger/blender-3d-generator; слэш-команды /audit-game, /fix-log, /next-task, /make-3d. Пути относительные (${PLUGIN_ROOT}), работает в любом проекте.",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js"
+  },
   "dsh": {
-    "plugin": {
-      "skills": [
-        "godot-static-guard",
-        "godot-runtime-debugger",
-        "blender-3d-generator"
-      ],
-      "commands": [
-        "audit-game",
-        "fix-log",
-        "next-task",
-        "make-3d"
-      ],
-      "mcpServers": {
-        "godot-dsh-tools": {
-          "command": "python3",
-          "args": [
-            "${PLUGIN_ROOT}/tools/dsh_mcp_godot.py",
-            "--mcp"
-          ]
-        }
-      }
+    "bundle": {
+      "patch": "./cordis.patch.yml"
     }
   }
 }
