@@ -2,6 +2,8 @@
 
 # godot-dsh-suite
 
+Package version: **1.1.0** (2026-12-25).
+
 A DeepSeek Harness plugin that checks and fixes Godot 4.8 projects.
 It lives in its own folder and works in any project: it only reads and edits
 your game scripts, scenes and resources, and never touches anything else.

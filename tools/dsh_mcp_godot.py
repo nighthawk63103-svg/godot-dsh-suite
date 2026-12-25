@@ -80,6 +80,8 @@ RULES = {
     "LOAD_STEPS_MISMATCH": "load_steps в .tscn != 1 + ext_resource + sub_resource",
     "LOAD_STEPS_MISSING": "в .tscn отсутствует load_steps",
     "MODULATE_ON_NODE3D": "свойство modulate есть только у CanvasItem (2D/Control); у Node3D/CharacterBody3D его нет - обращение даёт Parse Error в Godot 4.8",
+    "LABEL3D_FONT_COLOR": "присваивание font_color у Label3D невалидно - в Godot 4 цвет текста задаётся через modulate (свойства font_color нет; клик по узлу даёт Invalid set index 'font_color'); пиши modulate = Color(...) (01_GODOT4_PITFALLS п.8, урок TASK-048-label3d)",
+
     "MISSING_PRELOAD_CONST": "class_name из другого .gd упомянут в теле файла без локального const X = preload(\"res://...X.gd\") в начале файла (глобальная регистрация может не успеть при загрузке скрипта; preload парсится в один проход, до class_name)",
     "ENGINE_PARSE_ERROR": "реальный парсер движка (godot --headless --path . --quit / flatpak) сообщил Parse Error / SCRIPT ERROR в .gd/.tscn/.tres - синтаксис сломан правкой строками (урок TASK-046-parse)",
     "AUDIOSERVER_GET_BUS_MUTE": "AudioServer.get_bus_mute() не существует в Godot 4.8 - используй AudioServer.is_bus_mute()",
@@ -111,6 +113,7 @@ _RE_RES_HEADER = re.compile(r"^\[gd_(scene|resource)[^\n]*", re.MULTILINE)
 RULES["TRES_MISSING_HEADER"] = "в .tres отсутствует заголовок [gd_resource ...] (формат Godot 4.4: uid= отдельной строкой не заменяет заголовок; нужен [gd_resource type=... load_steps=N])"
 RULES["DUPLICATE_FUNC_NAME"] = "дубликат func name( в одном .gd: Godot 4 даёт Parse Error «has the same name as a previously declared function» — объединить тела или переименовать дубликат (урок TASK-042-dupfunc)"
 RULES["PACKED_STRING_ARRAY_VARIADIC"] = "PackedStringArray со строковыми аргументами без [] - конструктор Godot 4 принимает Array, а не variadic-строки; писать PackedStringArray с массивом в квадратных скобках (урок TASK-042-packed)"
+RULES['OBJECT_GET_TWO_ARGS'] = ".get(ключ, значение_по_умолчанию) с двумя аргументами на не-словаре (объект/узел/ресурс): в Godot 4.8 у Object.get() максимум 1 аргумент (Too many arguments for function get()); на Dictionary.get(key, default) два аргумента валидны - проверь тип приёмника (01_GODOT4_PITFALLS п.4, урок TASK-049-get2args)"
 
 
 def _collect_tres_files(root: Path, target: Optional[Path]) -> List[Path]:
@@ -277,12 +280,58 @@ _ENGINE_BASE_CLASSES = {
 _ENGINE_BASE_CLASSES |= {"Node3DShadow"}
 
 _RE_MODULATE_SELF = re.compile(r"^[ \t]*\bmodulate\b\s*[=.]")
+_RE_FONT_COLOR = re.compile("font_color[ =]+")
 _RE_AUDIO_GET_MUTE = re.compile(r"AudioServer\.get_bus_mute\s*\(")
 _RE_CONST_ENUM_LINE = re.compile(r"^[ \t]*(const|enum)\b")
 _RE_PRELOAD_CONST_NAME = re.compile(r"const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*preload\s*\(")
 _RE_FUNC_DECL = re.compile(r"^[ \t]*(?:static\s+)?func\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 _RE_PACKED_VARIADIC = re.compile(r"PackedStringArray\s*\(\s*[\"\']")
 _CANVAS_ITEM_EXTENDS = {"CanvasItem", "Control", "Node2D", "Label3D", "Sprite2D", "Line2D", "Polygon2D", "TouchScreenButton", "CenterContainer", "PanelContainer", "VBoxContainer", "HBoxContainer", "MarginContainer", "ScrollContainer", "TextureRect", "ColorRect", "Label", "Button", "Panel"}
+
+_RE_OBJECT_GET_LINE = '.get('
+
+def _count_get_args_text(code, start):
+    depth, args, i, n = 0, 1, start, len(code)
+    while i < n:
+        c = code[i]
+        if c == '(':
+            depth += 1
+        elif c == ')':
+            if depth == 0:
+                return args
+            depth -= 1
+        elif c == ',' and depth == 0:
+            args += 1
+        i += 1
+    return None
+
+def _dict_names_on_line(line):
+    names = set()
+    var_name = None
+    if 'var ' in line:
+        rest = line.split('var ', 1)[1].lstrip()
+        cand = rest.split(None, 1)[0] if rest else ''
+        cand = cand.strip(':= ,')
+        if cand.isidentifier():
+            var_name = cand
+    if ': Dictionary' in line and var_name:
+        names.add(var_name)
+    if '= Dictionary()' in line and var_name:
+        names.add(var_name)
+    if ' as Dictionary' in line:
+        if var_name:
+            names.add(var_name)
+        cand = line.split(' as Dictionary', 1)[0].split()
+        if cand:
+            nm = cand[-1].strip('= ,')
+            if nm.isidentifier():
+                names.add(nm)
+    if ' is Dictionary' in line and var_name:
+        names.add(var_name)
+    if '= {' in line and var_name:
+        names.add(var_name)
+    return names
+
 
 
 def _strip_code(s: str) -> str:
@@ -401,7 +450,9 @@ def godot_static_audit(project_root: Optional[str] = None, target: Optional[str]
                              "fix": 'заменить на extends "' + _res_path(_decl) + '" ИЛИ добавить const ' + extends_class + ' = preload("' + _res_path(_decl) + '") в начало файла'})
         in_const_block = False
         func_names: Dict[str, int] = {}
+        dict_names = set()
         for i, line in enumerate(lines, start=1):
+            dict_names |= _dict_names_on_line(line)
             stripped = line.strip()
             if stripped.startswith("const ") and "=" in stripped:
                 in_const_block = True
@@ -438,6 +489,30 @@ def godot_static_audit(project_root: Optional[str] = None, target: Optional[str]
                 findings.append({"file": rel, "line": i, "rule": "PACKED_STRING_ARRAY_VARIADIC",
                                  "message": RULES["PACKED_STRING_ARRAY_VARIADIC"] + f": '{line.strip()}'",
                                  "fix": "обернуть аргументы в квадратные скобки: PackedStringArray([\"...\"]) (урок TASK-042-packed)"})
+            # Антипаттерн: font_color у Label3D - в Godot 4 цвет задаётся modulate (свойства font_color нет).
+            if _RE_FONT_COLOR.search(line):
+                findings.append({"file": rel, "line": i, "rule": "LABEL3D_FONT_COLOR",
+                                 "message": RULES["LABEL3D_FONT_COLOR"],
+                                 "fix": "заменить _label.font_color = ... на _label.modulate = ... (01_GODOT4_PITFALLS п.8)"})
+
+            # Антипаттерн 5: .get(ключ, умолчание) с двумя аргументами на не-словаре -
+            # у Object.get() в Godot 4.8 максимум 1 аргумент; Dictionary.get(key, default) валиден.
+            _code_get = _strip_code(line)
+            if ' is Dictionary' in _code_get:
+                _gi = -1
+            else:
+                _gi = _code_get.find('.get(')
+            while _gi >= 0:
+                _before = _code_get[:_gi].rstrip()
+                _toks = _before.replace('(', ' ').replace('[', ' ').replace(',', ' ').split()
+                _recv = _toks[-1].rstrip('.') if _toks else ''
+                _nargs = _count_get_args_text(_code_get, _gi + 5)
+                if _nargs is not None and _nargs >= 2 and _recv and _recv not in ('Dictionary', 'self', 'super') and not _recv.isupper() and _recv not in dict_names and not _before.endswith('{'):
+                    findings.append({'file': rel, 'line': i, 'rule': 'OBJECT_GET_TWO_ARGS',
+                                     'message': RULES['OBJECT_GET_TWO_ARGS'] + f' (receiver {_recv!r}: {_code_get[_gi:_gi + 60].strip()})',
+                                     'fix': 'для Dictionary оставь .get(key, default); для объектов/узлов/ресурсов - obj.get(key) или (obj.get(key) if key in obj else default) / obj.key (урок TASK-049-get2args)'})
+                _gi = _code_get.find('.get(', _gi + 1)
+
             # Антипаттерн 1: modulate у Node3D/CharacterBody3D (есть только у CanvasItem)
             if extends_class and extends_class not in _CANVAS_ITEM_EXTENDS and _RE_MODULATE_SELF.match(line):
                 findings.append({"file": rel, "line": i, "rule": "MODULATE_ON_NODE3D",
@@ -802,7 +877,7 @@ def append_lesson(text: str) -> Dict[str, Any]:
 # --------------------------------------------------------------------------
 
 _MCP_TOOLS = [
-    {"name": "godot_static_audit", "description": "Статический аудит GAME/**/*.gd, GAME/**/*.tscn и GAME/**/*.tres: var := из Variant, устаревшие has_tree/billboard_mode/initial_speed_min/max и initial_scale_min/max, дубликаты class_name, дубликаты func name( в одном .gd (DUPLICATE_FUNC_NAME), PackedStringArray со строковыми аргументами без квадратных скобок (PACKED_STRING_ARRAY_VARIADIC), пробельные/смешанные отступы, баланс скобок, load_steps в .tscn/.tres (1 + ext_resource + sub_resource), структура .tres (секции [ext_resource] с живым путём скрипта для script_class-ресурсов и [resource] со всеми полями, без stray-строки uid= после заголовка; TRES_MISSING_EXT_RESOURCE/TRES_MISSING_RESOURCE/TRES_STRAY_UID_LINE), modulate у Node3D (есть только у CanvasItem), class_name в const-инициализаторе без const X = preload(...), AudioServer.get_bus_mute() -> is_bus_mute().",
+    {"name": "godot_static_audit", "description": "godot_static_audit GAME/**/*.gd , .get(ключ, умолчание) на не-словарях (OBJECT_GET_TWO_ARGS: у Object.get() максимум 1 аргумент), GAME/**/*.tscn и GAME/**/*.tres: var := из Variant, устаревшие has_tree/billboard_mode/initial_speed_min/max и initial_scale_min/max, дубликаты class_name, дубликаты func name( в одном .gd (DUPLICATE_FUNC_NAME), PackedStringArray со строковыми аргументами без квадратных скобок (PACKED_STRING_ARRAY_VARIADIC), пробельные/смешанные отступы, баланс скобок, load_steps в .tscn/.tres (1 + ext_resource + sub_resource), структура .tres (секции [ext_resource] с живым путём скрипта для script_class-ресурсов и [resource] со всеми полями, без stray-строки uid= после заголовка; TRES_MISSING_EXT_RESOURCE/TRES_MISSING_RESOURCE/TRES_STRAY_UID_LINE), modulate у Node3D (есть только у CanvasItem), font_color у Label3D (LABEL3D_FONT_COLOR: цвет задаётся modulate), class_name в const-инициализаторе без const X = preload(...), AudioServer.get_bus_mute() -> is_bus_mute().",
      "inputSchema": {"type": "object", "properties": {"project_root": {"type": "string"}, "target": {"type": "string"}},
                      "additionalProperties": True}},
     {"name": "read_latest_game_bugs", "description": "Читает только последнюю сессию (после последнего [BOOT]) из game_runtime.log и last_godot_run.log; выводит только ERROR, SCRIPT ERROR и [WARN_DEAD_FEATURE].",
