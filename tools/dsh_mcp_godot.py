@@ -86,6 +86,8 @@ RULES = {
     "TRES_MISSING_EXT_RESOURCE": "в .tres-ресурсе со script_class отсутствует секция [ext_resource] со ссылкой на скрипт (урок: байки bylichka_group_b/c - Parse Error Unexpected end of file после патча заголовка; нужен живой путь скрипта + [resource] без лишней строки uid=)",
     "TRES_MISSING_RESOURCE": "в .tres отсутствует секция [resource] с полями ресурса",
     "TRES_STRAY_UID_LINE": "в .tres лишняя строка uid= после заголовка [gd_resource] - Godot 4.8 даёт Parse Error Unexpected end of file; uid пишется только внутри заголовка",
+    "TSCN_NODE_AS_SUBRESOURCE": "[sub_resource type=\"ТипУзла\"] в .tscn невалиден: NavigationAgent3D/Node3D/MeshInstance3D/CollisionShape3D и другие типы УЗЛОВ нельзя создать как sub_resource (это не ресурсы - Godot: 'Can't create sub resource of type ... as it's not a resource type'); объяви тип секцией [node name=\"...\" type=\"ТипУзла\" parent=\".\"] и пересчитай load_steps = 1 + ext_resource + sub_resource (урок TASK-047)",
+    "EXTENDS_UNPRELOADED_CLASS": "extends ИмяКласса (голый идентификатор) в .gd вместо пути к скрипту: class_name ИмяКласса из другого файла может не успеть зарегистрироваться при парсинге - Godot даёт 'Could not find base class' (EnemyBoss.gd:1); пиши extends \"res://путь/ИмяКласса.gd\" или добавь const ИмяКласса = preload(\"res://путь/ИмяКласса.gd\") в начало файла (урок TASK-047)",
 }
 
 _DEPRECATED_PATTERNS = [
@@ -227,6 +229,53 @@ _RE_MIXED_INDENT = re.compile(r"^(\t+)( +)")
 _RE_STRING_OR_COMMENT = re.compile(r'''#.*$|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\$(?:"[^"]*"|'[^']*')''', re.MULTILINE)
 _RE_FIX_VAR = re.compile(r"^(\s*var\s+[A-Za-z_][A-Za-z0-9_]*)\s*:=\s*")
 _RE_EXTENDS = re.compile(r"^[ \t]*extends\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
+_RE_SUB_RES_TYPE = re.compile(r"^\s*\[sub_resource\s+type=\"([^\"]+)\"", re.MULTILINE)
+# Типы, которые являются УЗЛАМИ (Node), а не ресурсами: их нельзя писать в [sub_resource type="..."]
+# (урок TASK-047: NavigationAgent3D внутри [sub_resource] даёт 'Can't create sub resource of type ... as it's not a resource type')
+_NODE_TYPE_NAMES = {
+    "Node", "Node2D", "Node3D", "CanvasItem", "Control", "BaseButton", "Button", "Label", "Panel",
+    "PanelContainer", "VBoxContainer", "HBoxContainer", "CenterContainer", "MarginContainer", "ScrollContainer",
+    "TextureRect", "ColorRect", "LineEdit", "TextEdit", "Tree", "ItemList", "Slider", "SpinBox", "ProgressBar",
+    "CheckBox", "CheckButton", "RadioButton", "MenuButton", "PopupMenu", "Window", "SubViewport", "Viewport",
+    "CharacterBody3D", "CharacterBody2D", "StaticBody3D", "StaticBody2D", "RigidBody3D", "RigidBody2D",
+    "Area3D", "Area2D", "CollisionShape3D", "CollisionShape2D", "CollisionPolygon3D", "CollisionPolygon2D",
+    "MeshInstance3D", "MeshInstance2D", "Sprite3D", "Sprite2D", "Label3D", "Camera3D", "Camera2D",
+    "DirectionalLight3D", "OmniLight3D", "SpotLight3D", "WorldEnvironment", "GridMap",
+    "Path3D", "Path2D", "NavigationAgent3D", "NavigationAgent2D", "NavigationRegion3D", "NavigationRegion2D",
+    "NavigationObstacle3D", "NavigationObstacle2D", "AnimationPlayer", "AnimationTree", "AnimationPlayer2D",
+    "AnimationTree2D", "Timer", "AudioStreamPlayer", "AudioStreamPlayer2D", "AudioStreamPlayer3D",
+    "RayCast3D", "RayCast2D", "VisibilityNotifier3D", "VisibilityNotifier2D", "GPUParticles3D", "GPUParticles2D",
+    "CPUParticles3D", "CPUParticles2D", "VehicleBody3D", "Wheel3D", "Skeleton3D", "BoneAttachment3D",
+    "MultiMeshInstance3D", "MultiMeshInstance2D", "ReflectionProbe", "Decal", "LightmapGI", "LightmapProbe",
+    "OccluderInstance3D", "NoiseGenerator2D", "PhysicsBody3D", "PhysicsBody2D",
+    "CollisionObject3D", "CollisionObject2D", "GeometryInstance3D", "VisualInstance3D", "Node3DShadow",
+}
+# Базовые классы движка, которые можно писать голым идентификатором в `extends` (без пути к скрипту)
+_ENGINE_BASE_CLASSES = {
+    "Node", "Node2D", "Node3D", "CanvasItem", "Control", "BaseButton", "Button", "Label", "Panel",
+    "PanelContainer", "VBoxContainer", "HBoxContainer", "CenterContainer", "MarginContainer", "ScrollContainer",
+    "TextureRect", "ColorRect", "LineEdit", "TextEdit", "Tree", "ItemList", "Slider", "SpinBox", "ProgressBar",
+    "CheckBox", "CheckButton", "RadioButton", "MenuButton", "PopupMenu", "Window", "SubViewport", "Viewport",
+    "CharacterBody3D", "CharacterBody2D", "StaticBody3D", "StaticBody2D", "RigidBody3D", "RigidBody2D",
+    "Area3D", "Area2D", "CollisionShape3D", "CollisionShape2D", "CollisionPolygon3D", "CollisionPolygon2D",
+    "MeshInstance3D", "MeshInstance2D", "Sprite3D", "Sprite2D", "Label3D", "Camera3D", "Camera2D",
+    "DirectionalLight3D", "OmniLight3D", "SpotLight3D", "WorldEnvironment", "Environment", "GridMap",
+    "Path3D", "Path2D", "NavigationAgent3D", "NavigationAgent2D", "NavigationRegion3D", "NavigationRegion2D",
+    "AnimationPlayer", "AnimationTree", "Timer", "AudioStreamPlayer", "AudioStreamPlayer2D", "AudioStreamPlayer3D",
+    "RayCast3D", "RayCast2D", "VisibilityNotifier3D", "VisibilityNotifier2D",
+    "GPUParticles3D", "GPUParticles2D", "CPUParticles3D", "CPUParticles2D",
+    "VehicleBody3D", "Skeleton3D", "BoneAttachment3D", "MultiMeshInstance3D", "MultiMeshInstance2D",
+    "ReflectionProbe", "Decal", "LightmapGI", "OccluderInstance3D",
+    "Resource", "RefCounted", "Object", "Variant", "String", "int", "float", "bool", "Array", "Dictionary",
+    "PackedStringArray", "PackedInt32Array", "PackedFloat32Array", "PackedVector3Array", "PackedByteArray",
+    "PhysicsBody3D", "PhysicsBody2D", "CollisionObject3D", "CollisionObject2D", "GeometryInstance3D",
+    "VisualInstance3D", "Shape3D", "Shape2D", "Mesh", "Material", "Texture2D", "Texture", "Shader",
+    "Curve", "Gradient", "AudioStream", "Theme", "StyleBox", "Font", "InputEvent", "InputEventKey",
+    "CanvasLayer", "Node2DShadow", "TileMap", "TileMapLayer", "YSort", "Camera2DShadow",
+    "SceneTree", "EditorPlugin", "EditorScript", "GLTFDocument", "GLTFState", "PackedScene",
+}
+_ENGINE_BASE_CLASSES |= {"Node3DShadow"}
+
 _RE_MODULATE_SELF = re.compile(r"^[ \t]*\bmodulate\b\s*[=.]")
 _RE_AUDIO_GET_MUTE = re.compile(r"AudioServer\.get_bus_mute\s*\(")
 _RE_CONST_ENUM_LINE = re.compile(r"^[ \t]*(const|enum)\b")
@@ -338,6 +387,18 @@ def godot_static_audit(project_root: Optional[str] = None, target: Optional[str]
             extends_class = mext.group(1)
         local_preloads = set(_RE_PRELOAD_CONST_NAME.findall(text))
         lines = text.splitlines()
+        extends_line = 0
+        for _li, _ln in enumerate(lines, start=1):
+            if _RE_EXTENDS.match(_ln):
+                extends_line = _li
+                break
+        # Антипаттерн 4: extends ИмяКласса (голый идентификатор) вместо пути к скрипту -
+        # class_name из другого файла может не успеть зарегистрироваться при парсинге ('Could not find base class').
+        if extends_class and extends_class not in _ENGINE_BASE_CLASSES and extends_class != own_class:
+            _decl = class_names.get(extends_class, ["неизвестный файл"])[0]
+            findings.append({"file": rel, "line": extends_line or 1, "rule": "EXTENDS_UNPRELOADED_CLASS",
+                             "message": RULES["EXTENDS_UNPRELOADED_CLASS"] + f": '{extends_class}' (class_name объявлен в {_decl})",
+                             "fix": 'заменить на extends "' + _res_path(_decl) + '" ИЛИ добавить const ' + extends_class + ' = preload("' + _res_path(_decl) + '") в начало файла'})
         in_const_block = False
         func_names: Dict[str, int] = {}
         for i, line in enumerate(lines, start=1):
@@ -434,6 +495,13 @@ def godot_static_audit(project_root: Optional[str] = None, target: Optional[str]
                              "message": "не удалось прочитать файл", "fix": None})
             continue
         _check_load_steps(text, rel, findings)
+        # Антипаттерн: тип УЗЛА внутри [sub_resource type="..."] (NavigationAgent3D и т.п.) - не ресурс, Godot: 'Can't create sub resource of type ... as it's not a resource type'
+        for _m in _RE_SUB_RES_TYPE.finditer(text):
+            _t = _m.group(1)
+            if _t in _NODE_TYPE_NAMES:
+                findings.append({"file": rel, "line": text[:_m.start()].count("\n") + 1, "rule": "TSCN_NODE_AS_SUBRESOURCE",
+                                 "message": RULES["TSCN_NODE_AS_SUBRESOURCE"] + f": [sub_resource type=\"{_t}\"]",
+                                 "fix": 'удалить секцию [sub_resource] и объявить [node name="..." type="' + _t + '" parent="."]; пересчитать load_steps = 1 + ext_resource + sub_resource'})
 
     # 3) .tres - load_steps (ресурсы боссов и баек, 01_GODOT4_PITFALLS / урок TASK-015)
     for p in files_tres:
