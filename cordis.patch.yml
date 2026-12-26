@@ -1,4 +1,4 @@
-plugins:
-  - id: godot4-ai-toolkit
-    package: godot4-ai-toolkit
-    enabled: true
+- insert:
+    - id: godot4-ai-toolkit
+      name: godot4-ai-toolkit
+      config: {}
