@@ -1,0 +1,13 @@
+- insert:
+    - id: godot4-ai-toolkit
+      name: 'godot4-ai-toolkit'
+      config: {}
+    - id: godot4-ai-toolkit
+      name: 'godot4-ai-toolkit'
+      config: {}
+    - id: godot-scene-and-ui-guard
+      name: 'godot-scene-and-ui-guard'
+      config: {}
+    - id: dsh-orchestrator-pilot
+      name: 'dsh-orchestrator-pilot'
+      config: {}

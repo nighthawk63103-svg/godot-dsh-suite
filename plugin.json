@@ -1,0 +1,13 @@
+{
+  "name": "godot4-ai-toolkit",
+  "version": "2.0.0",
+  "description": "DSH-пакет godot4-ai-toolkit - единый плагин статического аудита и автосборки Godot 4.8 (объединяет godot4-ai-toolkit, godot-scene-and-ui-guard, dsh-orchestrator-pilot + мастер-раннер готовности TASK-057). Модули: (1) godot-static-guard - tools/dsh_mcp_godot.py (--audit/--bugs/--search/--fix/--lesson/--fix-load-steps/--engine-parse/--selftest/--mcp; 15 правил VAR_INFERRED/DEPRECATED_API/DUPLICATE_CLASS_NAME/SPACE_INDENT/MIXED_INDENT/BRACKET_BALANCE/LOAD_STEPS_*/MODULATE_ON_NODE3D/LABEL3D_FONT_COLOR/MISSING_PRELOAD_CONST/ENGINE_PARSE_ERROR/AUDIOSERVER_GET_BUS_MUTE/TRES_*/TSCN_NODE_AS_SUBRESOURCE/EXTENDS_UNPRELOADED_CLASS + 5 правил TASK-057 DEDENT_TO_ZERO/FOREIGN_SYNTAX/FOR_VAR_SHADOW/STATIC_ON_PRELOAD/SCENETREE_PROCESS_BOOL), tools/post_write_guard.py (пост-хук .gd: пробелы->табы, var := -> var =, 5 новых проверок), tools/dsh_mcp_blender.py (.glb); (2) godot-ui-layout-guard - tools/godot_ui_and_flow_audit.py (--audit/--selftest/--mcp; 4.1-4.5: живые пути ресурсов, UI-вёрстка, ввод/сигналы/жизненный цикл, структурный линтинг); (3) orchestrator-budget-guardrails - tools/dsh_workflow_pilot.py (--ping/--budget-report/--sync-registry/--check-paths/--classify-log/--selftest/--mcp; 4.6-4.10); (4) godot-readiness-runner - tools/godot_readiness_runner.py (--project GAME: 4 стадии -> PASS/WARN/FAIL -> балл 0-100/100, цель >= 95). MCP-серверы (stdio JSON-RPC 2.0): godot-dsh-tools, godot-scene-ui-audit, dsh-workflow-pilot. Слэш-команды: /audit-game, /fix-log, /next-task, /make-3d, /audit-ui-flow, /smoke-test, /pilot-check. Пути относительные (${PLUGIN_ROOT}), работает в любом проекте.",
+  "skills": ["godot-static-guard","godot-runtime-debugger","blender-3d-generator","godot-ui-layout-guard","godot-signal-input-guard","godot-resource-path-validator","orchestrator-budget-guardrails","registry-and-sandbox-pilot","runtime-probe-classifier"],
+  "commands": ["audit-game","fix-log","next-task","make-3d","audit-ui-flow","smoke-test","pilot-check"],
+  "mcpServers": {
+    "godot-dsh-tools": {"command": "python3","args": ["${PLUGIN_ROOT}/tools/dsh_mcp_godot.py","--mcp"]},
+    "godot-scene-ui-audit": {"command": "python3","args": ["${PLUGIN_ROOT}/tools/godot_ui_and_flow_audit.py","--mcp"]},
+    "dsh-workflow-pilot": {"command": "python3","args": ["${PLUGIN_ROOT}/tools/dsh_workflow_pilot.py","--mcp"]}
+  },
+  "license": "MIT"
+}
