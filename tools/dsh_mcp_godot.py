@@ -326,10 +326,21 @@ def _dict_names_on_line(line):
             nm = cand[-1].strip('= ,')
             if nm.isidentifier():
                 names.add(nm)
-    if ' is Dictionary' in line and var_name:
-        names.add(var_name)
+    if ' is Dictionary' in line:
+        for _d in re.findall(r'(\w+)\s+is\s+Dictionary', line):
+            if _d.isidentifier():
+                names.add(_d)
+        if var_name:
+            names.add(var_name)
     if '= {' in line and var_name:
         names.add(var_name)
+    # Именованные параметры функций/аргументы с явной аннотацией : Dictionary (func f(x: Dictionary, ...)).
+    for _p in re.findall(r'(\w+)\s*:\s*Dictionary', line):
+        names.add(_p)
+    # Переменные цикла for x in Y: считаем словарём, только если тело guard'а `x is Dictionary` встречается в файле (обрабатывается построчно до .get) или итерируемое имя уже известно как словарь.
+    _fl = re.match(r'^[ \t]*for[ \t]+(\w+)[ \t]+in[ \t]+(\w+)', line)
+    if _fl and _fl.group(1).isidentifier() and _fl.group(2) in names:
+        names.add(_fl.group(1))
     return names
 
 
