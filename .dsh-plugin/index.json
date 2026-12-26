@@ -1,12 +1,26 @@
 {
   "name": "godot4-ai-toolkit",
   "version": "2.0.0",
-  "title": "Godot 4 AI Suite (unified)",
-  "description": "Единый DSH-пакет: статический аудит Godot 4.8 (godot4-ai-toolkit: 15 правил + 5 правил TASK-057 DEDENT_TO_ZERO/FOREIGN_SYNTAX/FOR_VAR_SHADOW/STATIC_ON_PRELOAD/SCENETREE_PROCESS_BOOL), аудит UI/сцен (godot-scene-and-ui-guard 4.1-4.5), пилот оркестратора (dsh-orchestrator-pilot 4.6-4.10), мастер-раннер готовности (godot_readiness_runner.py --project GAME -> PASS/WARN/FAIL -> 0-100/100, цель >= 95). stdio MCP JSON-RPC 2.0; слэш-команды /audit-game /fix-log /next-task /make-3d /audit-ui-flow /smoke-test /pilot-check. Пути относительные (${PLUGIN_ROOT}).",
+  "title": "Godot DSH Suite",
+  "description": "DSH-пакет статического аудита и автосборки Godot 4.8: dsh_mcp_godot.py (--audit/--bugs/--search/--fix/--lesson/--fix-load-steps/--mcp), post_write_guard.py, dsh_mcp_blender.py; MCP-сервер godot-dsh-tools (stdio JSON-RPC 2.0); скиллы godot-static-guard/godot-runtime-debugger/blender-3d-generator; слэш-команды /audit-game, /fix-log, /next-task, /make-3d. Пути относительные (${PLUGIN_ROOT}), работает в любом проекте.",
   "source": "local",
-  "repository": "~/.dsh/plugins/godot4-ai-toolkit",
-  "skills": ["godot-static-guard","godot-runtime-debugger","blender-3d-generator","godot-ui-layout-guard","godot-signal-input-guard","godot-resource-path-validator","orchestrator-budget-guardrails","registry-and-sandbox-pilot","runtime-probe-classifier"],
-  "commands": ["audit-game","fix-log","next-task","make-3d","audit-ui-flow","smoke-test","pilot-check"],
-  "mcpServers": ["godot-dsh-tools","godot-scene-ui-audit","dsh-workflow-pilot"],
-  "install": {"method": "local-dir","path": "~/.dsh/plugins/godot4-ai-toolkit"}
+  "repository": "~/godot4-ai-toolkit",
+  "skills": [
+    "godot-static-guard",
+    "godot-runtime-debugger",
+    "blender-3d-generator"
+  ],
+  "commands": [
+    "audit-game",
+    "fix-log",
+    "next-task",
+    "make-3d"
+  ],
+  "mcpServers": [
+    "godot-dsh-tools"
+  ],
+  "install": {
+    "method": "local-dir",
+    "path": "~/godot4-ai-toolkit"
+  }
 }
