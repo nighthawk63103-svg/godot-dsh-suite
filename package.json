@@ -1,26 +1,14 @@
 {
   "name": "godot4-ai-toolkit",
   "version": "2.0.0",
-  "description": "Godot4 AI Toolkit \u2014 All-in-one Godot 4.8 AI Suite: 15-rule GDScript pre-compiler, UI/Scene guard, budget orchestrator, E2E smoke bot & Blender 3D generator",
+  "private": true,
   "type": "module",
-  "main": "index.js",
   "exports": {
-    ".": "./index.js",
-    "./plugin.json": "./plugin.json"
-  },
-  "keywords": [
-    "dsh-plugin",
-    "cordis-plugin",
-    "godot",
-    "godot4",
-    "gdscript",
-    "blender"
-  ],
-  "license": "MIT",
-  "cordis": {
-    "plugin": "./plugin.json"
+    ".": "./index.js"
   },
   "dsh": {
-    "plugin": "./plugin.json"
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
   }
 }
